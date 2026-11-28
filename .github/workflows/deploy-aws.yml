@@ -10,7 +10,9 @@ on:
       - packages/daemon/**
       - packages/sdk/**
       - packages/event-schema/**
-      - infra/aws/**
+      - infra/aws/ecs-express-services.yml
+      - infra/aws/deploy-services-stack.sh
+      - infra/aws/set-express-alarm-threshold.sh
       - buildspec.aws.yml
       - package.json
       - pnpm-lock.yaml
