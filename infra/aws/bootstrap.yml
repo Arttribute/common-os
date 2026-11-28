@@ -248,7 +248,7 @@ Resources:
     Properties:
       Encrypted: true
       PerformanceMode: generalPurpose
-      ThroughputMode: elastic
+      ThroughputMode: bursting
       BackupPolicy:
         Status: ENABLED
       FileSystemTags:
