@@ -2,7 +2,7 @@ FROM public.ecr.aws/docker/library/node:22-alpine AS api-builder
 
 WORKDIR /app
 
-RUN npm install -g pnpm
+RUN npm install -g pnpm@9.15.3
 
 COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
 COPY packages/ ./packages/

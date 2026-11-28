@@ -51,3 +51,9 @@ jobs:
 
       - name: Test packages
         run: pnpm --filter './packages/*' run test --passWithNoTests
+
+      - name: Build API
+        run: pnpm --filter @common-os/api build
+
+      - name: Test API
+        run: pnpm --filter @common-os/api test -- --runInBand
