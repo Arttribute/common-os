@@ -133,6 +133,23 @@ export async function resolveToken(token: string): Promise<ResolvedToken | null>
     return { tenantId: '*', authType: 'service' }
   }
 
+  // CommonOS credentials have their own namespace and database-backed
+  // revocation. Resolve them locally instead of introspecting every daemon
+  // poll through the public identity service.
+  if (token.startsWith('cos_live_')) {
+    const hash = createHash('sha256').update(token).digest('hex')
+    const tenant = await (await tenants()).findOne({ apiKeyHash: hash }).lean()
+    if (!tenant) return null
+    return { tenantId: await canonicalTenantId(tenant), authType: 'tenant' }
+  }
+
+  if (token.startsWith('cos_agent_')) {
+    const hash = createHash('sha256').update(token).digest('hex')
+    const agent = await (await agents()).findOne({ agentTokenHash: hash }).lean()
+    if (!agent) return null
+    return { tenantId: agent.tenantId, agentId: agent._id, authType: 'agent' }
+  }
+
   const identity = await verifyCommonsIdentityToken(token)
   if (identity) {
     if (identity.actor_type === 'service') {
@@ -169,20 +186,6 @@ export async function resolveToken(token: string): Promise<ResolvedToken | null>
       workspaceId: identity.workspace_id ?? tenant.workspaceId,
       authType: 'identity',
     }
-  }
-
-  if (token.startsWith('cos_live_')) {
-    const hash = createHash('sha256').update(token).digest('hex')
-    const tenant = await (await tenants()).findOne({ apiKeyHash: hash }).lean()
-    if (!tenant) return null
-    return { tenantId: await canonicalTenantId(tenant), authType: 'tenant' }
-  }
-
-  if (token.startsWith('cos_agent_')) {
-    const hash = createHash('sha256').update(token).digest('hex')
-    const agent = await (await agents()).findOne({ agentTokenHash: hash }).lean()
-    if (!agent) return null
-    return { tenantId: agent.tenantId, agentId: agent._id, authType: 'agent' }
   }
 
   // Privy JWT

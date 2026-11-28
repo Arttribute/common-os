@@ -355,7 +355,7 @@ router.get("/:agentId/tasks/next", async (c) => {
       .findOneAndUpdate(
         { _id: taskId, agentId, status: "queued" },
         { $set: { status: "running", startedAt: new Date() } },
-        { new: true }
+        { returnDocument: "after" }
       )
       .lean();
     if (!task) return c.body(null, 204);
@@ -487,7 +487,7 @@ router.get("/:agentId/messages/next", async (c) => {
               error: null,
             },
           },
-          { new: true }
+          { returnDocument: "after" }
         )
         .lean();
       if (msg) return dispatchMessage(msg as HumanMessageDoc);
@@ -521,7 +521,7 @@ router.get("/:agentId/messages/next", async (c) => {
             error: null,
           },
         },
-        { sort: { createdAt: 1 }, new: true }
+        { sort: { createdAt: 1 }, returnDocument: "after" }
       )
       .lean();
     if (!claimed) return c.body(null, 204);
@@ -756,7 +756,7 @@ router.post("/:agentId/messages/axl/response", async (c) => {
                 updatedAt: now,
               },
             },
-            { new: true }
+            { returnDocument: "after" }
           )
           .lean()
       : null;
@@ -890,7 +890,7 @@ router.post("/:agentId/messages/:msgId/respond", async (c) => {
               : {}),
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       )
       .lean();
     if (!msg) {
@@ -1057,7 +1057,7 @@ router.post("/:agentId/messages/:msgId/fail", async (c) => {
       .findOneAndUpdate(
         { _id: msgId, agentId },
         { $set: { status: "failed", error, failedAt: now, updatedAt: now } },
-        { new: true }
+        { returnDocument: "after" }
       )
       .lean();
     if (!msg) return c.json({ error: "message not found" }, 404);
