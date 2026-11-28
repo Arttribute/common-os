@@ -1,10 +1,10 @@
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
-import { logger } from 'hono/logger'
 import { cors } from 'hono/cors'
 import { WebSocketServer } from 'ws'
 import { authMiddleware } from './middleware/auth.js'
 import { rateLimitMiddleware } from './middleware/ratelimit.js'
+import { requestLogger } from './middleware/requestLogger.js'
 import { resolveToken } from './utils/resolveToken.js'
 import { authRouter } from './routes/auth.js'
 import { fleetsRouter } from './routes/fleets.js'
@@ -25,7 +25,7 @@ import { startComputerReconciler } from './services/computer-reconciler.js'
 
 const app = new Hono<Env>()
 
-app.use('*', logger())
+app.use('*', requestLogger)
 app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }))
 app.use('*', rateLimitMiddleware)
 
