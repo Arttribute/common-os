@@ -4,32 +4,49 @@ on:
   push:
     branches:
       - main
-    paths:
-      - apps/api/**
-      - apps/runner/**
-      - packages/daemon/**
-      - packages/sdk/**
-      - packages/event-schema/**
-      - infra/aws/ecs-express-services.yml
-      - infra/aws/deploy-services-stack.sh
-      - infra/aws/set-express-alarm-threshold.sh
-      - buildspec.aws.yml
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - .github/workflows/deploy-aws.yml
   workflow_dispatch:
-
-concurrency:
-  group: deploy-common-os-aws-production
-  cancel-in-progress: false
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
+  plan:
+    name: Check AWS build inputs
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.scope.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BEFORE" || true
+          fi
+          deploy=$(node infra/aws/deploy-scope.mjs plan services "$BEFORE" HEAD)
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+          if [[ "$deploy" == false ]]; then
+            echo "This change leaves the Common OS AWS build inputs unchanged."
+          fi
+
   deploy:
+    needs: plan
+    if: needs.plan.outputs.deploy == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-common-os-aws-production
+      queue: max
     name: Build and deploy in AWS
     runs-on: ubuntu-latest
     environment: production
