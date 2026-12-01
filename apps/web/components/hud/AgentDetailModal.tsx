@@ -1746,7 +1746,9 @@ export function AgentDetailModal() {
           response: null,
           respondedAt: null,
           source: data.source === 'axl' ? 'axl' : 'human',
-          axlDirection: null,
+          axlDirection: data.axlDirection === 'outbound' ? 'outbound' : data.axlDirection === 'inbound' ? 'inbound' : null,
+          fromAgentId: typeof data.fromAgentId === 'string' ? data.fromAgentId : null,
+          toAgentId: typeof data.toAgentId === 'string' ? data.toAgentId : null,
           runtimeStatus: null,
         }, sessionId)
       } else if (data.type === 'message_status' && data.status === 'processing') {

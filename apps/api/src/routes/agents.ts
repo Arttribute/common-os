@@ -10,7 +10,7 @@ import { inspectAgentPodEks, normalizeWorkspaceReadPath, readAgentWorkspaceFile,
 import { removeAgentFromWorldState } from "../services/world.js";
 import type { Env, MessageDoc } from "../types.js";
 import { publicAgent } from "../utils/public-agent.js";
-import { fleetAgentPowerEnabled, hasPaidRuntimePlan, recordAgentWork, requestFleetAgentWake, resolveFleetAgentOwner, supportsFleetAgentPower } from "../services/agent-power.js";
+import { acceptsQueuedPeerMessages, fleetAgentPowerEnabled, hasPaidRuntimePlan, recordAgentWork, requestFleetAgentWake, resolveFleetAgentOwner, supportsFleetAgentPower } from "../services/agent-power.js";
 
 const router = new Hono<Env>();
 
@@ -378,7 +378,7 @@ router.get("/:id/peers", async (c) => {
 		const list = await (await agents())
 			.find(
 				{ fleetId: c.req.param("id"), tenantId: c.get("tenantId") },
-				{ _id: 1, permissionTier: 1, config: 1, axl: 1, commons: 1, wallet: 1 },
+				{ _id: 1, permissionTier: 1, config: 1, axl: 1, commons: 1, wallet: 1, kind: 1, pod: 1, power: 1, status: 1 },
 			)
 			.lean();
 
@@ -389,6 +389,7 @@ router.get("/:id/peers", async (c) => {
 					permissionTier: a.permissionTier,
 					peerId: a.axl.peerId,
 					multiaddr: a.axl.multiaddr,
+					queuedPeerDelivery: a.status !== "terminated" && acceptsQueuedPeerMessages(a),
 					walletAddress: a.wallet?.address ?? a.commons?.walletAddress ?? null,
 					chainIds: a.wallet?.chainIds ?? [84532],
 				})),

@@ -438,7 +438,7 @@ export async function launchCloudInstance(
     hermesGatewayUrl: process.env.HERMES_GATEWAY_URL,
     runnerUrl: process.env.RUNNER_URL,
     axlPeers,
-    axlDisabled: agentWake || (agentDoc.power?.managed && !agentDoc.power.keepAlive),
+    axlDisabled: agentWake || agentDoc.power?.managed,
     worldRoom: agentDoc.world.room,
     worldX: agentDoc.world.x,
     worldY: agentDoc.world.y,

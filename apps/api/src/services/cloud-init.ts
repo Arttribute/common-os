@@ -20,7 +20,7 @@ import {
   hermesChannelEnvironment,
   hermesModelId,
 } from "./hermes-config.js";
-import { createKubernetesPodIdempotently } from "./kubernetes-pods.js";
+import { createKubernetesPodIdempotently, hasQueueOnlyFleetIngress } from "./kubernetes-pods.js";
 
 export { computerNamespaceManifests, computerRuntimeIdentity };
 
@@ -2016,7 +2016,7 @@ export async function suspendComputerPod(opts: {
 }
 
 /** Only suspend a native runtime with a bound workspace and no direct peer listener. */
-export async function suspendableFleetPod(namespace: string, agentId: string, managed = false) {
+export async function suspendableFleetPod(namespace: string, agentId: string) {
   const kc = await getEksKubeConfig(
     process.env.AWS_REGION ?? "us-east-1",
     process.env.EKS_CLUSTER ?? "common-os-agents",
@@ -2026,15 +2026,12 @@ export async function suspendableFleetPod(namespace: string, agentId: string, ma
   try {
     const pod = await api.readNamespacedPod({ namespace, name });
     const [container] = pod.spec?.containers ?? [];
-    const peerMode = container?.env?.find((variable) => variable.name === "AXL_MODE")?.value;
     const claim = pod.spec?.volumes?.find((volume) => volume.name === "agent-storage")
       ?.persistentVolumeClaim?.claimName;
     if (
       pod.status?.phase !== "Running" ||
       pod.metadata?.deletionTimestamp ||
-      pod.metadata?.ownerReferences?.length ||
-      pod.spec?.containers.length !== 1 ||
-      (!managed && !["off", "disabled"].includes(peerMode ?? "")) ||
+      !hasQueueOnlyFleetIngress(pod) ||
       !container?.volumeMounts?.some((mount) => mount.name === "agent-storage" && mount.mountPath === "/mnt/shared") ||
       claim !== "agent-storage"
     ) return null;
@@ -2042,6 +2039,32 @@ export async function suspendableFleetPod(namespace: string, agentId: string, ma
     return workspace.status?.phase === "Bound" ? pod.metadata?.uid ?? null : null;
   } catch (error) {
     if (kubernetesStatusCode(error) === 404) return null;
+    throw error;
+  }
+}
+
+export async function suspendFleetPod(namespace: string, agentId: string, uid: string) {
+  const kc = await getEksKubeConfig(
+    process.env.AWS_REGION ?? "us-east-1",
+    process.env.EKS_CLUSTER ?? "common-os-agents",
+  );
+  const api = kc.makeApiClient(k8s.CoreV1Api);
+  const name = `agent-${agentId.replace(/_/g, "-")}`;
+  try {
+    const pod = await api.readNamespacedPod({ namespace, name });
+    const version = pod.metadata?.resourceVersion;
+    if (pod.metadata?.uid !== uid || !version || !hasQueueOnlyFleetIngress(pod)) return false;
+    if (!pod.metadata.deletionTimestamp) {
+      await api.deleteNamespacedPod({
+        namespace,
+        name,
+        gracePeriodSeconds: 20,
+        body: { preconditions: { uid, resourceVersion: version } },
+      });
+    }
+    return true;
+  } catch (error) {
+    if (kubernetesStatusCode(error) === 404) return true;
     throw error;
   }
 }

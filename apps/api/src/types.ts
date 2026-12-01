@@ -403,5 +403,6 @@ export interface HumanMessageDoc {
   toAgentId?: string | null;
   axlPeerId?: string | null;
   axlMessageId?: string | null;
+  peerReplyMessageId?: string | null;
   createdAt: Date;
 }
