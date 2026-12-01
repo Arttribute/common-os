@@ -20,6 +20,10 @@ Parameters:
     Type: String
   EfsFileSystemId:
     Type: String
+  AgentIdleSleepEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
   ApiPublicUrl:
     Type: String
     Default: ""
@@ -67,6 +71,8 @@ Resources:
             Value: !Ref RunnerPublicUrl
           - Name: AGC_API_URL
             Value: https://api.agentcommons.io
+          - Name: AGENT_IDLE_SLEEP_ENABLED
+            Value: !Ref AgentIdleSleepEnabled
           - Name: AGENT_WALLET_CHAIN_IDS
             Value: "84532"
           - Name: AGENT_WALLET_DEFAULT_CHAIN_ID

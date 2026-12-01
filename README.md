@@ -62,9 +62,26 @@ The World UI makes the fleet visible — agents appear as characters in a 2.5D i
 | `hermes` | Hermes gateway | Hermes-native agents with CommonOS tasks, world state, and cost telemetry |
 | `guest` | Tenant Docker image + `@common-os/sdk` or HTTP contract | Custom frameworks — LangGraph, CrewAI, AutoGen, internal agents |
 
+### Agent power
+
+New native AWS fleet agents use on-demand power by default. After 15 minutes
+without work, the Kubernetes pod stops and the persistent workspace stays
+attached to the agent. A queued task, message, or workspace read wakes it.
+
+An authenticated owner with an active paid subscription can select **Always
+on**. The server rechecks eligibility before keeping an idle agent awake.
+Choose Always on at creation for direct AXL delivery. Existing direct peer
+runtimes, connected messaging runtimes, and ephemeral workspaces require
+separate migration before idle suspension.
+
+The AWS services stack enables the policy with `AgentIdleSleepEnabled`.
+Setting it to false stops new idle suspensions. Existing sleeping agents can
+still wake when work arrives.
+
 ### Gensyn AXL — P2P inter-agent messaging
 
-Every agent pod runs an AXL node (`axl start --port 4001`). The daemon registers its multiaddr with the control plane at boot. When a worker completes a task, it notifies the manager directly via AXL — no central broker. The World UI shows the message exchange as agents walk and talk.
+Peer-enabled agents register their AXL multiaddr with the control plane at boot.
+The World UI shows the message exchange as agents walk and talk.
 
 ### World state data flow
 

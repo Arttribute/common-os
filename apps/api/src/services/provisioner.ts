@@ -5,7 +5,7 @@ import type {
   ComputerResourceProfile,
   ComputerResourceSpec,
 } from "./computer-resources.js";
-import { launchAgentPod, launchAgentPodEks } from "./cloud-init.js";
+import { launchAgentPod, launchAgentPodEks, terminateAgentPodEks } from "./cloud-init.js";
 import { ensureAgentWallet } from "./agentWallet.js";
 import { persistedRuntimeConfig } from "./runtime-config-safety.js";
 
@@ -85,6 +85,7 @@ export interface ProvisionAgentOptions {
   resourceMode?: "fixed" | "elastic" | null;
   resourceSpec?: ComputerResourceSpec | null;
   idleTtlMinutes?: number | null;
+  powerPreference?: { keepAlive: boolean };
   computerPolicy?: {
     allowBrowser: boolean;
     allowTerminal: boolean;
@@ -181,6 +182,9 @@ export async function provisionAgent(
     agentTokenHash,
     status: "provisioning",
     desiredState: "running",
+    ...(opts.powerPreference ? {
+      power: { managed: true, keepAlive: opts.powerPreference.keepAlive, lastActivityAt: now },
+    } : {}),
     resourceProfile: opts.resourceProfile ?? null,
     resourceMode: opts.resourceMode ?? null,
     resourceSpec: opts.resourceSpec ?? null,
@@ -399,6 +403,10 @@ export async function launchCloudInstance(
   agentToken: string,
   commonsApiKey: string | null
 ): Promise<void> {
+  const agentWake = agentDoc.kind !== "computer" && agentDoc.power?.state === "waking";
+  const launchOwner = agentWake
+    ? { _id: agentDoc._id, agentTokenHash: agentDoc.agentTokenHash, "power.state": "waking" }
+    : { _id: agentDoc._id };
   const runtimeCommonsApiKey =
     commonsApiKey ??
     (agentDoc.commons.agentId ? await agentCommonsServiceToken() : null);
@@ -430,6 +438,7 @@ export async function launchCloudInstance(
     hermesGatewayUrl: process.env.HERMES_GATEWAY_URL,
     runnerUrl: process.env.RUNNER_URL,
     axlPeers,
+    axlDisabled: agentWake || (agentDoc.power?.managed && !agentDoc.power.keepAlive),
     worldRoom: agentDoc.world.room,
     worldX: agentDoc.world.x,
     worldY: agentDoc.world.y,
@@ -462,14 +471,20 @@ export async function launchCloudInstance(
 
     const result = await Promise.race([launch, deadline]);
 
-    await (
+    const updated = await (
       await agents()
     ).updateOne(
-      { _id: agentDoc._id },
+      launchOwner,
       {
         $set: {
           "pod.namespaceId": result.serviceId,
           "pod.lastError": null,
+          ...(agentWake ? {
+            "power.state": null,
+            "power.retryAt": null,
+            "power.podUid": null,
+            "power.wakeRequestedAt": null,
+          } : {}),
           ...(agentDoc.kind === "computer"
             ? {
                 "compute.namespace": result.serviceId,
@@ -482,6 +497,10 @@ export async function launchCloudInstance(
         },
       }
     );
+    if (agentWake && !updated.matchedCount) {
+      const terminated = await (await agents()).exists({ _id: agentDoc._id, status: "terminated" });
+      if (terminated) await terminateAgentPodEks(result.serviceId);
+    }
   } catch (err) {
     console.error(
       `[provisioner] cloud launch failed for ${agentDoc._id}:`,
@@ -489,6 +508,12 @@ export async function launchCloudInstance(
     );
     const now = new Date();
     const errorMessage = err instanceof Error ? err.message : String(err);
+    if (agentWake) {
+      await (await agents()).updateOne(launchOwner, {
+        $set: { "pod.lastError": "Could not wake agent. Will retry.", updatedAt: now },
+      });
+      return;
+    }
     const current =
       agentDoc.kind === "computer"
         ? await (await agents())

@@ -22,6 +22,7 @@ import { worldStates, ensureIndexes } from './db/mongo.js'
 import { subscribeToFleet, unsubscribeFromFleet } from './db/memory.js'
 import type { Env } from './types.js'
 import { startComputerReconciler } from './services/computer-reconciler.js'
+import { fleetAgentPowerEnabled, startFleetAgentPowerReconciler } from './services/agent-power.js'
 
 const app = new Hono<Env>()
 
@@ -30,7 +31,11 @@ app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type']
 app.use('*', rateLimitMiddleware)
 
 // Health check — no auth
-app.get('/health', (c) => c.json({ status: 'ok', ts: new Date().toISOString() }))
+app.get('/health', (c) => c.json({
+  status: 'ok',
+  ts: new Date().toISOString(),
+  agentIdleSleep: fleetAgentPowerEnabled() && process.env.CLOUD_PROVIDER !== 'gcp',
+}))
 
 // Auth endpoints — /auth/tenant is public; /auth/me uses authMiddleware internally
 app.route('/auth', authRouter)
@@ -62,6 +67,7 @@ const server = serve({ fetch: app.fetch, port }, () => {
 
 void ensureIndexes()
 startComputerReconciler()
+startFleetAgentPowerReconciler()
 
 // WebSocket server attached to the same HTTP server
 // GET /fleets/:id/stream?token=<api-key-or-agent-token>

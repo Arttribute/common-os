@@ -86,8 +86,8 @@ router.post("/", async (c) => {
 			const agentStatus = (agentDoc.kind === "computer" && agentDoc.desiredState === "stopped"
 				? "stopped"
 				: statusMap[event.payload.status] ?? event.payload.status) as import("../types.js").AgentStatus;
-			await agentCol.updateOne(
-				{ _id: agentId },
+			const saved = await agentCol.updateOne(
+				{ _id: agentId, agentTokenHash: agentDoc.agentTokenHash, "power.state": null, status: { $ne: "terminated" } },
 				{
 					$set: {
 						status: agentStatus,
@@ -96,9 +96,14 @@ router.post("/", async (c) => {
 							: {}),
 						updatedAt: now,
 					},
+					...(agentDoc.kind !== "computer" &&
+						(event.payload.status === "working" ||
+							(event.payload.status === "idle" && agentDoc.status !== "idle") ||
+							(event.payload.status === "online" && !agentDoc.power?.lastActivityAt)) ?
+						{ $max: { "power.lastActivityAt": now } } : {}),
 				},
 			);
-			await (await worldStates()).updateOne(
+			if (saved.matchedCount) await (await worldStates()).updateOne(
 				{ fleetId: agentDoc.fleetId, "agents.agentId": agentId },
 				{ $set: { "agents.$.status": agentStatus, updatedAt: now } },
 			);
@@ -153,6 +158,7 @@ router.post("/", async (c) => {
 			);
 		} else if (event.type === "heartbeat") {
 			const heartbeatProvesRunning =
+				!agentDoc.power?.state &&
 				agentDoc.desiredState !== "stopped" &&
 				["provisioning", "starting", "stopped"].includes(agentDoc.status);
 			const runtimePayload = event.payload
@@ -165,8 +171,8 @@ router.post("/", async (c) => {
 					},
 				}
 				: {};
-			await agentCol.updateOne(
-				{ _id: agentId },
+			const saved = await agentCol.updateOne(
+				{ _id: agentId, agentTokenHash: agentDoc.agentTokenHash, "power.state": null, status: { $ne: "terminated" } },
 				{
 					$set: {
 						lastHeartbeatAt: now,
@@ -184,7 +190,7 @@ router.post("/", async (c) => {
 					},
 				},
 			);
-			if (heartbeatProvesRunning) {
+			if (saved.matchedCount && heartbeatProvesRunning) {
 				await (await worldStates()).updateOne(
 					{ fleetId: agentDoc.fleetId, "agents.agentId": agentId },
 					{ $set: { "agents.$.status": "running", updatedAt: now } },

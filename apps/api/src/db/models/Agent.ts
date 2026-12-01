@@ -44,6 +44,15 @@ const AgentSchema = new Schema<AgentDoc>(
       default: 'running',
       required: true,
     },
+    power: {
+      managed: Boolean,
+      keepAlive: Boolean,
+      lastActivityAt: Date,
+      state: { type: String, enum: ['suspending', 'sleeping', 'waking', null] },
+      podUid: String,
+      retryAt: Date,
+      wakeRequestedAt: Date,
+    },
     resourceProfile: {
       type: String,
       enum: ['starter', 'standard', 'performance', 'gpu', null],
@@ -148,6 +157,7 @@ const AgentSchema = new Schema<AgentDoc>(
 
 AgentSchema.index({ tenantId: 1, status: 1 })
 AgentSchema.index({ fleetId: 1 })
+AgentSchema.index({ 'power.state': 1, status: 1, 'power.lastActivityAt': 1 })
 AgentSchema.index({ tenantId: 1, kind: 1, status: 1 })
 AgentSchema.index(
   { kind: 1, externalAgentId: 1 },

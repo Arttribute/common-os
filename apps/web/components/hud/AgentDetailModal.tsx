@@ -590,6 +590,9 @@ function ComputerView({ agentRole, pod, snapshot, loading, error, apiUrl, fleetI
   const [fileContent, setFileContent] = useState<string | null>(null)
   const [fileLoading, setFileLoading] = useState(false)
   const [fileError, setFileError] = useState<string | null>(null)
+  const fileRequest = useRef<AbortController | null>(null)
+
+  useEffect(() => () => fileRequest.current?.abort(), [agentId])
 
   const tree = snapshot ? parseSnapshot(snapshot) : null
 
@@ -618,7 +621,14 @@ function ComputerView({ agentRole, pod, snapshot, loading, error, apiUrl, fleetI
   }
 
   function navUp() {
-    if (openFilePath) { setOpenFilePath(null); setFileContent(null); setFileError(null); return }
+    if (openFilePath) {
+      fileRequest.current?.abort()
+      setOpenFilePath(null)
+      setFileContent(null)
+      setFileError(null)
+      setFileLoading(false)
+      return
+    }
     if (path.length === 0) return
     navigateTo(path.slice(0, -1))
   }
@@ -634,13 +644,26 @@ function ComputerView({ agentRole, pod, snapshot, loading, error, apiUrl, fleetI
       return
     }
 
+    fileRequest.current?.abort()
+    const controller = new AbortController()
+    fileRequest.current = controller
     setFileLoading(true)
     try {
       const token = await resolveToken()
-      const res = await fetch(
-        `${apiUrl}/fleets/${fleetId}/agents/${agentId}/workspace/read?path=${encodeURIComponent(fullPath)}`,
-        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
-      )
+      const url = `${apiUrl}/fleets/${fleetId}/agents/${agentId}/workspace/read?path=${encodeURIComponent(fullPath)}`
+      const readFile = () => fetch(url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: controller.signal,
+      })
+      let res = await readFile()
+      for (let attempt = 0; res.status === 202 && attempt < 45 && !controller.signal.aborted; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 4_000))
+        res = await readFile()
+      }
+      if (res.status === 202) {
+        setFileError('The agent is still starting. Open the file again in a moment.')
+        return
+      }
       if (res.ok) {
         const data = await res.json() as { content?: string } | string
         const content = typeof data === 'string' ? data : (data as { content?: string }).content ?? ''
@@ -650,9 +673,9 @@ function ComputerView({ agentRole, pod, snapshot, loading, error, apiUrl, fleetI
         setFileError(errorText(data, `Could not read file (${res.status})`))
       }
     } catch {
-      setFileError('Could not connect to workspace API')
+      if (!controller.signal.aborted) setFileError('Could not connect to workspace API')
     } finally {
-      setFileLoading(false)
+      if (!controller.signal.aborted) setFileLoading(false)
     }
   }
 
@@ -1403,6 +1426,9 @@ export function AgentDetailModal() {
   const [allMessages, setAllMessages] = useState<SessionEntry[]>([])
   const [sessionError, setSessionError] = useState<string | null>(null)
   const [workspaceError, setWorkspaceError] = useState<string | null>(null)
+  const [powerPreference, setPowerPreference] = useState<{ agentId: string; keepAlive: boolean } | null>(null)
+  const [powerSaving, setPowerSaving] = useState(false)
+  const [powerError, setPowerError] = useState<string | null>(null)
   const [walletInfo, setWalletInfo] = useState<WalletInfo | null>(null)
   const [walletLoading, setWalletLoading] = useState(false)
   const [walletError, setWalletError] = useState<string | null>(null)
@@ -1531,9 +1557,16 @@ export function AgentDetailModal() {
         headers: { Authorization: `Bearer ${token}` },
       })
       if (res.ok) {
-        const data = await res.json() as { workspace?: { snapshot?: string } | null; browser?: BrowserInfo | null }
+        const data = await res.json() as {
+          workspace?: { snapshot?: string } | null
+          browser?: BrowserInfo | null
+          powerPreference?: { keepAlive: boolean } | null
+        }
         setSnapshot(data.workspace?.snapshot ?? null)
         setBrowser(data.browser ?? null)
+        setPowerPreference(data.powerPreference
+          ? { agentId: selectedId, keepAlive: data.powerPreference.keepAlive }
+          : null)
       } else {
         const data = await res.json().catch(() => null)
         setWorkspaceError(errorText(data, `could not load workspace snapshot (${res.status})`))
@@ -1544,6 +1577,29 @@ export function AgentDetailModal() {
     finally { setSnapLoading(false) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLive, selectedId, fleetId])
+
+  async function changePowerPreference(keepAlive: boolean) {
+    if (!fleetId || !selectedId) return
+    setPowerSaving(true)
+    setPowerError(null)
+    try {
+      const token = await resolveToken()
+      const res = await fetch(`${apiUrl}/fleets/${fleetId}/agents/${selectedId}/power`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepAlive }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) throw new Error(errorText(data, 'Could not save the power preference.'))
+      setPowerPreference((preference) => preference?.agentId === selectedId
+        ? { agentId: selectedId, keepAlive: data.keepAlive === true }
+        : preference)
+    } catch (error) {
+      setPowerError(error instanceof Error ? error.message : 'Could not save the power preference.')
+    } finally {
+      setPowerSaving(false)
+    }
+  }
 
   const fetchWallet = useCallback(async () => {
     if (!isLive || !selectedId || !fleetId) return
@@ -1839,6 +1895,24 @@ export function AgentDetailModal() {
           commonOsAgentId={agent.agentId}
           commons={agent.commons}
         />
+
+        {tab === 'computer' && powerPreference && powerPreference.agentId === selectedId && (
+          <div style={{ padding: '8px 14px', color: '#cbd5e1', fontSize: 12 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={powerPreference.keepAlive}
+                disabled={powerSaving}
+                onChange={(event) => void changePowerPreference(event.target.checked)}
+              />
+              Always on
+            </label>
+            <span style={{ color: '#94a3b8' }}>
+              Requires a paid plan. On-demand agents sleep after 15 minutes without work.
+            </span>
+            {powerError && <p role="alert">{powerError}</p>}
+          </div>
+        )}
 
         {/* Tab bar */}
         <div style={{

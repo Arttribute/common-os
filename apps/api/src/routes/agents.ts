@@ -6,10 +6,11 @@ import {
 	agentCommonsServiceToken,
 	provisionAgent,
 } from "../services/provisioner.js";
-import { inspectAgentPodEks, readAgentWorkspaceFile, terminateAgentPod, terminateAgentPodEks, WorkspaceReadError } from "../services/cloud-init.js";
+import { inspectAgentPodEks, normalizeWorkspaceReadPath, readAgentWorkspaceFile, terminateAgentPod, terminateAgentPodEks, WorkspaceReadError } from "../services/cloud-init.js";
 import { removeAgentFromWorldState } from "../services/world.js";
 import type { Env, MessageDoc } from "../types.js";
 import { publicAgent } from "../utils/public-agent.js";
+import { fleetAgentPowerEnabled, hasPaidRuntimePlan, recordAgentWork, requestFleetAgentWake, resolveFleetAgentOwner, supportsFleetAgentPower } from "../services/agent-power.js";
 
 const router = new Hono<Env>();
 
@@ -26,6 +27,7 @@ router.post("/:id/agents", async (c) => {
 		permissionTier?: "manager" | "worker";
 		room?: string;
 		integrationPath?: "native" | "openclaw" | "hermes" | "guest";
+		keepAlive?: boolean;
 		dockerImage?: string;
 		nativeConfig?: {
 			modelProvider?: string;
@@ -49,6 +51,9 @@ router.post("/:id/agents", async (c) => {
 		agentCommonsId?: string;
 	}>();
 	if (!body.role) return c.json({ error: "role is required" }, 400);
+	if (body.keepAlive !== undefined && typeof body.keepAlive !== "boolean") {
+		return c.json({ error: "keepAlive must be a boolean" }, 400);
+	}
 
 	const fleet = await (await fleets()).findOne({
 		_id: fleetId,
@@ -93,6 +98,20 @@ router.post("/:id/agents", async (c) => {
 	}
 
 	try {
+		const managed = fleetAgentPowerEnabled() && process.env.CLOUD_PROVIDER !== "gcp" &&
+			(body.integrationPath ?? "native") === "native";
+		if (body.keepAlive) {
+			const owner = c.get("userId");
+			if (!owner || !["identity", "gateway"].includes(c.get("authType"))) {
+				return c.json({ error: "Sign in as the agent owner to configure Always on." }, 403);
+			}
+			if (!managed) {
+				return c.json({ error: "This runtime does not support the power preference yet." }, 409);
+			}
+			if (!await hasPaidRuntimePlan(owner)) {
+				return c.json({ error: "Always-on agents require an active paid plan.", code: "upgrade_required" }, 402);
+			}
+		}
 		const agent = await provisionAgent({
 			fleetId,
 			tenantId: c.get("tenantId"),
@@ -105,6 +124,7 @@ router.post("/:id/agents", async (c) => {
 			permissionTier: body.permissionTier ?? "worker",
 			room: body.room ?? fleet.worldConfig.rooms[0]?.id ?? "dev-room",
 			integrationPath: body.integrationPath ?? "native",
+			powerPreference: managed ? { keepAlive: body.keepAlive === true } : undefined,
 			dockerImage: body.dockerImage ?? null,
 			nativeConfig: body.nativeConfig
 				? {
@@ -163,7 +183,17 @@ router.get("/:id/agents/:agentId", async (c) => {
 			tenantId: c.get("tenantId"),
 		}).lean();
 		if (!agent) return c.json({ error: "agent not found" }, 404);
-		return c.json(publicAgent(agent));
+		const userId = c.get("userId");
+		const canConfigurePower = Boolean(
+			fleetAgentPowerEnabled() &&
+			userId && ["identity", "gateway"].includes(c.get("authType")) &&
+			await resolveFleetAgentOwner(agent) === userId &&
+			await supportsFleetAgentPower(agent).catch(() => false)
+		);
+		return c.json({
+			...publicAgent(agent),
+			powerPreference: canConfigurePower ? { keepAlive: agent.power?.keepAlive === true } : null,
+		});
 	} catch {
 		return c.json({ error: "database error" }, 503);
 	}
@@ -178,6 +208,13 @@ router.get("/:id/agents/:agentId/runtime-status", async (c) => {
 			tenantId: c.get("tenantId"),
 		}).lean();
 		if (!agent) return c.json({ error: "agent not found" }, 404);
+		if (agent.power?.state) {
+			return c.json({
+				powerState: agent.power.state,
+				phase: agent.power.state === "sleeping" ? "Stopped" : "Pending",
+				nodeName: null, podIp: null, conditions: [], containers: [], pvc: null,
+			});
+		}
 		if (!agent.pod.namespaceId) {
 			return c.json({ error: "agent pod is not ready" }, 409);
 		}
@@ -192,6 +229,42 @@ router.get("/:id/agents/:agentId/runtime-status", async (c) => {
 	}
 });
 
+// Change the owner's availability preference. Tenant API keys and agent/service
+// credentials do not represent the owner interacting with this setting.
+router.put("/:id/agents/:agentId/power", async (c) => {
+	const userId = c.get("userId");
+	if (!userId || !["identity", "gateway"].includes(c.get("authType"))) {
+		return c.json({ error: "Sign in as the agent owner to change its power preference." }, 403);
+	}
+	const input = await c.req.json<{ keepAlive?: unknown }>().catch(() => null);
+	if (typeof input?.keepAlive !== "boolean") {
+		return c.json({ error: "keepAlive must be a boolean" }, 400);
+	}
+	try {
+		const col = await agents();
+		const scope = { _id: c.req.param("agentId"), fleetId: c.req.param("id"), tenantId: c.get("tenantId") };
+		const agent = await col.findOne({ ...scope, status: { $ne: "terminated" } }).lean();
+		if (!agent) return c.json({ error: "agent not found" }, 404);
+		if (await resolveFleetAgentOwner(agent) !== userId) {
+			return c.json({ error: "Only the agent owner can change its power preference." }, 403);
+		}
+		if (!fleetAgentPowerEnabled() || !await supportsFleetAgentPower(agent)) {
+			return c.json({ error: "This runtime does not support the power preference yet." }, 409);
+		}
+		if (input.keepAlive && !await hasPaidRuntimePlan(userId)) {
+			return c.json({ error: "Always-on agents require an active paid plan.", code: "upgrade_required" }, 402);
+		}
+		const updated = await col.updateOne(
+			{ ...scope, status: { $ne: "terminated" }, "commons.ownerUserId": agent.commons.ownerUserId ?? null },
+			{ $set: { "power.keepAlive": input.keepAlive, updatedAt: new Date() } },
+		);
+		if (!updated.matchedCount) return c.json({ error: "Agent ownership or availability changed. Try again." }, 409);
+		return c.json({ keepAlive: input.keepAlive });
+	} catch {
+		return c.json({ error: "Could not verify or save the power preference." }, 503);
+	}
+});
+
 // GET /fleets/:id/agents/:agentId/workspace/read?path=/file.txt
 router.get("/:id/agents/:agentId/workspace/read", async (c) => {
 	try {
@@ -200,7 +273,19 @@ router.get("/:id/agents/:agentId/workspace/read", async (c) => {
 			fleetId: c.req.param("id"),
 			tenantId: c.get("tenantId"),
 		}).lean();
-		if (!agent) return c.json({ error: "agent not found" }, 404);
+		if (!agent || agent.status === "terminated") return c.json({ error: "agent not found" }, 404);
+		const path = c.req.query("path") ?? "";
+		normalizeWorkspaceReadPath(path);
+		if (agent.power?.state || !await recordAgentWork(agent._id)) {
+			await requestFleetAgentWake(agent);
+			c.header("Retry-After", "4");
+			return c.json({ code: "agent_waking" }, 202);
+		}
+		if ((agent.power?.managed || (agent.resourceGeneration ?? 1) > 1) &&
+			["provisioning", "starting"].includes(agent.status)) {
+			c.header("Retry-After", "4");
+			return c.json({ code: "agent_waking" }, 202);
+		}
 		if (!agent.pod.namespaceId) {
 			return c.json({ error: "agent pod is not ready" }, 409);
 		}
@@ -211,7 +296,7 @@ router.get("/:id/agents/:agentId/workspace/read", async (c) => {
 			provider: agent.pod.provider,
 			region: agent.pod.region,
 			rootDir: agent.workspace?.rootDir,
-			path: c.req.query("path") ?? "",
+			path,
 		});
 
 		return c.json({ content });
@@ -263,6 +348,10 @@ router.delete("/:id/agents/:agentId", async (c) => {
 		}).lean();
 		if (!agent) return c.json({ error: "agent not found" }, 404);
 
+		await col.updateOne(
+			{ _id: agent._id, tenantId: agent.tenantId },
+			{ $set: { status: "terminated", desiredState: "terminated", "power.state": null, updatedAt: new Date() } },
+		);
 		if (agent.pod.namespaceId) {
 			try {
 				if (agent.pod.provider === "gcp") {
@@ -275,10 +364,6 @@ router.delete("/:id/agents/:agentId", async (c) => {
 			}
 		}
 
-		await col.updateOne(
-			{ _id: agent._id },
-			{ $set: { status: "terminated", updatedAt: new Date() } },
-		);
 		await removeAgentFromWorldState(agent.fleetId, agent._id);
 
 		return c.json({ ok: true });
