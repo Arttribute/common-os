@@ -10,21 +10,36 @@ phases:
       - IMAGE_TAG="${CODEBUILD_RESOLVED_SOURCE_VERSION:-manual}-${CODEBUILD_BUILD_NUMBER}"
       - REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
       - API_IMAGE="${REGISTRY}/${API_ECR_REPOSITORY}:${IMAGE_TAG}"
-      - RUNNER_IMAGE="${REGISTRY}/${RUNNER_ECR_REPOSITORY}:${IMAGE_TAG}"
-      - AGENT_IMAGE="${REGISTRY}/${AGENT_ECR_REPOSITORY}:${IMAGE_TAG}"
+      - |
+        DEPLOYED_IMAGES=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME:-common-os-services}" --region "$AWS_REGION" --query 'Stacks[0].Parameters' --output json) || DEPLOYED_IMAGES='[]'
+        IMAGE_PLAN=$(printf '%s' "$DEPLOYED_IMAGES" | node infra/aws/image-build-plan.mjs)
+        RUNNER_IMAGE=$(jq -er '.runner.uri' <<< "$IMAGE_PLAN")
+        AGENT_IMAGE=$(jq -er '.agent.uri' <<< "$IMAGE_PLAN")
+        BUILD_RUNNER=$(jq -r '.runner.build' <<< "$IMAGE_PLAN")
+        BUILD_AGENT=$(jq -r '.agent.build' <<< "$IMAGE_PLAN")
       - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
   build:
     commands:
-      - corepack enable && corepack prepare pnpm@9.15.3 --activate
-      - pnpm install --frozen-lockfile
-      - pnpm --filter @common-os/events build
-      - pnpm --filter @common-os/sdk build
-      - pnpm --filter @common-os/daemon build
-      - docker build --platform linux/amd64 -f apps/api/agent/Dockerfile --build-arg COMMONOS_COMMIT_SHA="$CODEBUILD_RESOLVED_SOURCE_VERSION" --build-arg COMMONOS_BUILD_DATE="$CODEBUILD_BUILD_NUMBER" -t "$AGENT_IMAGE" .
-      - docker build --platform linux/amd64 -f apps/runner/Dockerfile -t "$RUNNER_IMAGE" .
+      - |
+        if [[ "$BUILD_AGENT" == true ]]; then
+          corepack enable && corepack prepare pnpm@9.15.3 --activate
+          pnpm install --frozen-lockfile
+          pnpm --filter @common-os/events build
+          pnpm --filter @common-os/sdk build
+          pnpm --filter @common-os/daemon build
+          docker build --platform linux/amd64 -f apps/api/agent/Dockerfile --build-arg COMMONOS_COMMIT_SHA="$CODEBUILD_RESOLVED_SOURCE_VERSION" --build-arg COMMONOS_BUILD_DATE="$CODEBUILD_BUILD_NUMBER" -t "$AGENT_IMAGE" .
+          docker push "$AGENT_IMAGE"
+        else
+          echo "Reusing the deployed agent image"
+        fi
+      - |
+        if [[ "$BUILD_RUNNER" == true ]]; then
+          docker build --platform linux/amd64 -f apps/runner/Dockerfile -t "$RUNNER_IMAGE" .
+          docker push "$RUNNER_IMAGE"
+        else
+          echo "Reusing the deployed runner image"
+        fi
       - docker build --platform linux/amd64 -f apps/api/Dockerfile -t "$API_IMAGE" .
-      - docker push "$AGENT_IMAGE"
-      - docker push "$RUNNER_IMAGE"
       - docker push "$API_IMAGE"
   post_build:
     commands:
