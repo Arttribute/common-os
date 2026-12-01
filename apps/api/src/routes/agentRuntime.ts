@@ -427,11 +427,16 @@ router.get("/:agentId/messages/next", async (c) => {
         `[runtime] message ${msg._id} has no Agent Commons sessionId; daemon will use runtime-local session handling`
       );
     }
+    // Peer messages carry sender context and must never be interpreted as a
+    // first-party terminal or browser instruction by an older daemon.
+    const content = msg.peerReplyMessageId
+      ? `Message from fleet peer ${msg.fromAgentId}:\n\n${msg.content}`
+      : msg.content;
     const messages = await buildMessageHistory(
       agentId,
       msg.sessionId,
       msg._id,
-      msg.content
+      content
     );
     console.log(
       `[runtime] dispatch message ${msg._id} agcSession=${
@@ -448,7 +453,7 @@ router.get("/:agentId/messages/next", async (c) => {
     });
     return c.json({
       id: msg._id,
-      content: msg.content,
+      content,
       messages,
       sessionId: msg.sessionId ?? null,
       agcSessionId,
