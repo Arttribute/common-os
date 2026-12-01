@@ -137,6 +137,15 @@ export interface AgentDoc {
   agentTokenHash: string;
   status: AgentStatus;
   desiredState: "running" | "stopped" | "terminated";
+  power?: {
+    managed?: boolean;
+    keepAlive?: boolean;
+    lastActivityAt?: Date | null;
+    state?: "suspending" | "sleeping" | "waking" | null;
+    podUid?: string | null;
+    retryAt?: Date | null;
+    wakeRequestedAt?: Date | null;
+  };
   resourceProfile?: ComputerResourceProfile | null;
   resourceMode?: "fixed" | "elastic" | null;
   resourceSpec?: ComputerResourceSpec | null;

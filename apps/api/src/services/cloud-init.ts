@@ -61,6 +61,7 @@ export interface LaunchOptions {
   workspaceDir?: string;
   runnerUrl?: string;
   axlPeers?: string;
+  axlDisabled?: boolean;
   worldRoom?: string;
   worldX?: number;
   worldY?: number;
@@ -221,7 +222,7 @@ export function commonRuntimeEnv(
     {
       name: "AXL_MODE",
       value:
-        opts.kind === "computer" ? "off" : process.env.AXL_MODE ?? "explicit",
+        opts.kind === "computer" || opts.axlDisabled ? "off" : process.env.AXL_MODE ?? "explicit",
     },
     { name: "POD_IP", valueFrom: { fieldRef: { fieldPath: "status.podIP" } } },
     { name: "WORLD_ROOM", value: opts.worldRoom ?? "dev-room" },
@@ -1230,7 +1231,7 @@ async function kubeConfigForProvider(
   );
 }
 
-function normalizeWorkspaceReadPath(rawPath: string): string {
+export function normalizeWorkspaceReadPath(rawPath: string): string {
   if (!rawPath || rawPath.includes("\0")) {
     throw new WorkspaceReadError("path is required", 400);
   }
@@ -1997,6 +1998,7 @@ export async function suspendComputerPod(opts: {
   region?: string | null;
   namespace: string;
   podName: string;
+  podUid?: string;
 }): Promise<void> {
   const kc = await kubeConfigForProvider(opts.provider, opts.region);
   const coreApi = kc.makeApiClient(k8s.CoreV1Api);
@@ -2005,10 +2007,42 @@ export async function suspendComputerPod(opts: {
       name: opts.podName,
       namespace: opts.namespace,
       gracePeriodSeconds: 20,
+      ...(opts.podUid ? { body: { preconditions: { uid: opts.podUid } } } : {}),
     });
   } catch (error) {
     const code = kubernetesStatusCode(error);
     if (code !== 404) throw error;
+  }
+}
+
+/** Only suspend a native runtime with a bound workspace and no direct peer listener. */
+export async function suspendableFleetPod(namespace: string, agentId: string, managed = false) {
+  const kc = await getEksKubeConfig(
+    process.env.AWS_REGION ?? "us-east-1",
+    process.env.EKS_CLUSTER ?? "common-os-agents",
+  );
+  const api = kc.makeApiClient(k8s.CoreV1Api);
+  const name = `agent-${agentId.replace(/_/g, "-")}`;
+  try {
+    const pod = await api.readNamespacedPod({ namespace, name });
+    const [container] = pod.spec?.containers ?? [];
+    const peerMode = container?.env?.find((variable) => variable.name === "AXL_MODE")?.value;
+    const claim = pod.spec?.volumes?.find((volume) => volume.name === "agent-storage")
+      ?.persistentVolumeClaim?.claimName;
+    if (
+      pod.status?.phase !== "Running" ||
+      pod.metadata?.deletionTimestamp ||
+      pod.metadata?.ownerReferences?.length ||
+      pod.spec?.containers.length !== 1 ||
+      (!managed && !["off", "disabled"].includes(peerMode ?? "")) ||
+      !container?.volumeMounts?.some((mount) => mount.name === "agent-storage" && mount.mountPath === "/mnt/shared") ||
+      claim !== "agent-storage"
+    ) return null;
+    const workspace = await api.readNamespacedPersistentVolumeClaim({ namespace, name: claim });
+    return workspace.status?.phase === "Bound" ? pod.metadata?.uid ?? null : null;
+  } catch (error) {
+    if (kubernetesStatusCode(error) === 404) return null;
+    throw error;
   }
 }
 

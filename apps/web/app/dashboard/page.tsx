@@ -382,6 +382,8 @@ export default function DashboardPage() {
   const [agentPrompt, setAgentPrompt] = useState('')
   const [agentTier, setAgentTier] = useState<'manager' | 'worker'>('worker')
   const [agentPath, setAgentPath] = useState<AgentPath>('native')
+  const [agentIdleSleep, setAgentIdleSleep] = useState(false)
+  const [agentKeepAlive, setAgentKeepAlive] = useState(false)
   const [nativeModelProvider, setNativeModelProvider] = useState('openai')
   const [nativeModelId, setNativeModelId] = useState('gpt-5.4-mini')
   const [nativeModelApiKey, setNativeModelApiKey] = useState('')
@@ -420,6 +422,16 @@ export default function DashboardPage() {
     void fetchFleets()
   }, [fetchFleets])
 
+  useEffect(() => {
+    if (!agentForm) return
+    let active = true
+    void apiFetch('/health')
+      .then((response) => response.ok ? response.json() : null)
+      .then((health) => { if (active) setAgentIdleSleep(health?.agentIdleSleep === true) })
+      .catch(() => { if (active) setAgentIdleSleep(false) })
+    return () => { active = false }
+  }, [agentForm, apiFetch])
+
   const fetchAgents = async (fleetId: string) => {
     if (agentsByFleet[fleetId]) return
     const res = await apiFetch(`/fleets/${fleetId}/agents`)
@@ -444,6 +456,7 @@ export default function DashboardPage() {
     setAgentPrompt('')
     setAgentTier('worker')
     setAgentPath('native')
+    setAgentKeepAlive(false)
     setNativeModelProvider('openai')
     setNativeModelId('gpt-5.4-mini')
     setNativeModelApiKey('')
@@ -521,6 +534,7 @@ export default function DashboardPage() {
           integrationPath: agentPath,
           ...(agentPath === 'native'
             ? {
+                ...(agentIdleSleep ? { keepAlive: agentKeepAlive } : {}),
                 nativeConfig: {
                   modelProvider: nativeModelProvider,
                   modelId: nativeModelId.trim() || 'gpt-5.4-mini',
@@ -837,6 +851,18 @@ export default function DashboardPage() {
               </div>
               {agentPath === 'native' && (
                 <div className="rounded-md border bg-muted/20 p-4">
+                  {agentIdleSleep && (
+                    <div className="mb-4 space-y-1">
+                      <Label className="flex items-center gap-2">
+                        <input type="checkbox" checked={agentKeepAlive}
+                          onChange={(event) => setAgentKeepAlive(event.target.checked)} />
+                        Always on
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        Always on requires a paid plan and enables direct peer delivery. On-demand agents wake for queued work.
+                      </p>
+                    </div>
+                  )}
                   <div className="mb-4">
                     <div className="text-sm font-medium">Agent Commons model</div>
                     <div className="mt-1 text-xs leading-5 text-muted-foreground">

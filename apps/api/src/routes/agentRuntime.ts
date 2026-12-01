@@ -14,6 +14,7 @@ import {
   enqueueHumanMessage,
   broadcastToFleet,
 } from "../db/memory.js";
+import { recordAgentWork } from "../services/agent-power.js";
 import {
   agentCommonsServiceToken,
   registerWithAgentCommons,
@@ -331,31 +332,18 @@ router.get("/:agentId/tasks/next", async (c) => {
     return c.json({ error: "forbidden" }, 403);
   }
 
-  let taskId = dequeueTask(agentId);
-
-  if (!taskId) {
-    // In-memory queue is empty (e.g. after API restart) — atomically claim from MongoDB
-    try {
-      const claimed = await (await tasks())
-        .findOneAndUpdate(
-          { agentId, status: "queued" },
-          { $set: { status: "running", startedAt: new Date() } },
-          { sort: { createdAt: 1 }, new: false }
-        )
-        .lean();
-      if (!claimed) return c.body(null, 204);
-      return c.json({ id: claimed._id, description: claimed.description });
-    } catch {
-      return c.json({ error: "database error" }, 503);
-    }
-  }
-
+  const taskId = dequeueTask(agentId);
+  const available = { agentId, status: "queued", ...(taskId ? { _id: taskId } : {}) };
   try {
-    const task = await (await tasks())
+    const col = await tasks();
+    if (!await col.exists(available) || !await recordAgentWork(agentId)) {
+      return c.body(null, 204);
+    }
+    const task = await col
       .findOneAndUpdate(
-        { _id: taskId, agentId, status: "queued" },
+        available,
         { $set: { status: "running", startedAt: new Date() } },
-        { returnDocument: "after" }
+        { sort: { createdAt: 1 }, returnDocument: "after" }
       )
       .lean();
     if (!task) return c.body(null, 204);
@@ -472,11 +460,22 @@ router.get("/:agentId/messages/next", async (c) => {
   try {
     const msgId = dequeueHumanMessage(agentId);
     const now = new Date();
+    const staleBefore = new Date(now.getTime() - MESSAGE_RECLAIM_MS);
+    const available = {
+      agentId,
+      $or: [
+        { status: "pending" },
+        { status: "processing", processingStartedAt: { $lte: staleBefore } },
+        { status: "processing", processingStartedAt: null, createdAt: { $lte: staleBefore } },
+      ],
+    };
+    const col = await humanMessages();
+    if (!await col.exists(available) || !await recordAgentWork(agentId)) {
+      return c.body(null, 204);
+    }
 
     if (msgId) {
-      const msg = await (
-        await humanMessages()
-      )
+      const msg = await col
         .findOneAndUpdate(
           { _id: msgId, agentId, status: "pending" },
           {
@@ -490,29 +489,12 @@ router.get("/:agentId/messages/next", async (c) => {
           { returnDocument: "after" }
         )
         .lean();
-      if (msg) return dispatchMessage(msg as HumanMessageDoc);
+      if (msg) return await dispatchMessage(msg as HumanMessageDoc);
     }
 
-    const staleBefore = new Date(now.getTime() - MESSAGE_RECLAIM_MS);
-    const claimed = await (
-      await humanMessages()
-    )
+    const claimed = await col
       .findOneAndUpdate(
-        {
-          agentId,
-          $or: [
-            { status: "pending" },
-            {
-              status: "processing",
-              processingStartedAt: { $lte: staleBefore },
-            },
-            {
-              status: "processing",
-              processingStartedAt: null,
-              createdAt: { $lte: staleBefore },
-            },
-          ],
-        },
+        available,
         {
           $set: {
             status: "processing",
@@ -525,7 +507,7 @@ router.get("/:agentId/messages/next", async (c) => {
       )
       .lean();
     if (!claimed) return c.body(null, 204);
-    return dispatchMessage(claimed as HumanMessageDoc);
+    return await dispatchMessage(claimed as HumanMessageDoc);
   } catch {
     return c.json({ error: "database error" }, 503);
   }
