@@ -1,7 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { agents, fleets, humanMessages, tasks, tenants, worldStates } from "../db/mongo.js";
 import type { AgentDoc } from "../types.js";
-import { suspendableFleetPod, suspendComputerPod } from "./cloud-init.js";
+import { suspendableFleetPod, suspendFleetPod } from "./cloud-init.js";
 import { agentCommonsServiceToken, launchCloudInstance } from "./provisioner.js";
 
 const IDLE_MS = 15 * 60_000;
@@ -16,13 +16,20 @@ export function fleetAgentPowerEnabled() {
   return process.env.AGENT_IDLE_SLEEP_ENABLED === "true" && canWakeFleetAgents();
 }
 
+export function acceptsQueuedPeerMessages(agent: AgentDoc) {
+  return agent.kind !== "computer" && agent.pod?.provider === "aws" &&
+    agent.config?.integrationPath === "native" && agent.power?.managed === true &&
+    !agent.axl?.peerId && !agent.axl?.multiaddr;
+}
+
 export async function supportsFleetAgentPower(agent: AgentDoc) {
   if (
     agent.kind === "computer" || agent.pod.provider !== "aws" ||
-    agent.config.integrationPath !== "native" || !agent.pod.namespaceId
+    agent.config.integrationPath !== "native" || !agent.pod.namespaceId ||
+    agent.axl?.peerId || agent.axl?.multiaddr
   ) return false;
   return Boolean(agent.power?.state ||
-    await suspendableFleetPod(agent.pod.namespaceId, agent._id, agent.power?.managed));
+    await suspendableFleetPod(agent.pod.namespaceId, agent._id));
 }
 
 export async function resolveFleetAgentOwner(agent: AgentDoc) {
@@ -75,7 +82,11 @@ async function hasWork(agent: AgentDoc, includeInFlight: boolean) {
   const filter = { agentId: agent._id, tenantId: agent.tenantId };
   const [task, message] = await Promise.all([
     (await tasks()).exists({ ...filter, status: { $in: includeInFlight ? ["queued", "running"] : ["queued"] } }),
-    (await humanMessages()).exists({ ...filter, status: { $in: includeInFlight ? ["pending", "processing"] : ["pending"] } }),
+    (await humanMessages()).exists({
+      ...filter,
+      axlDirection: { $ne: "outbound" },
+      status: { $in: includeInFlight ? ["pending", "processing"] : ["pending"] },
+    }),
   ]);
   return Boolean(task || message);
 }
@@ -91,21 +102,28 @@ async function finishSuspension(agent: AgentDoc) {
   const namespace = agent.pod.namespaceId;
   const podUid = agent.power?.podUid;
   if (!namespace || !podUid) throw new Error("Missing suspended pod identity");
-  await suspendComputerPod({
-    provider: "aws",
-    region: agent.pod.region,
-    namespace,
-    podName: `agent-${agent._id.replace(/_/g, "-")}`,
-    podUid,
+  const col = await agents();
+  const claim = { ...agentKey(agent), "power.state": "suspending", "power.podUid": podUid, status: "stopping" };
+  const current = await col.findOne(claim, { axl: 1 }).lean();
+  if (!current) return;
+  // A previous release allowed a stored preference to override the live
+  // listener check. Verify the registry and the exact pod on every attempt.
+  const suspended = !current.axl?.peerId && !current.axl?.multiaddr &&
+    await suspendFleetPod(namespace, agent._id, podUid);
+  const status = suspended ? "stopped" : "idle";
+  const result = await col.updateOne(claim, {
+    $set: {
+      status,
+      desiredState: suspended ? "stopped" : "running",
+      "power.state": suspended ? "sleeping" : null,
+      updatedAt: new Date(),
+    },
   });
-  const result = await (await agents()).updateOne(
-    { ...agentKey(agent), "power.state": "suspending", "power.podUid": podUid, status: "stopping" },
-    { $set: { status: "stopped", "power.state": "sleeping", updatedAt: new Date() } },
-  );
-  if (result.modifiedCount) await publishPowerStatus(agent, "stopped");
+  if (result.modifiedCount) await publishPowerStatus(agent, status);
 }
 
 async function trySuspending(agent: AgentDoc, now: Date) {
+  if (agent.axl?.peerId || agent.axl?.multiaddr) return;
   const col = await agents();
   const lastActivity = agent.power?.lastActivityAt;
   if (!lastActivity) {
@@ -118,7 +136,7 @@ async function trySuspending(agent: AgentDoc, now: Date) {
   if (now.getTime() - lastActivity.getTime() < IDLE_MS || await hasWork(agent, true)) return;
   const namespace = agent.pod.namespaceId;
   if (!namespace) return;
-  const podUid = await suspendableFleetPod(namespace, agent._id, agent.power?.managed);
+  const podUid = await suspendableFleetPod(namespace, agent._id);
   if (!podUid) return;
   if (agent.power?.keepAlive) {
     const ownerId = await resolveFleetAgentOwner(agent);
@@ -129,6 +147,8 @@ async function trySuspending(agent: AgentDoc, now: Date) {
       ...agentKey(agent),
       desiredState: { $nin: ["stopped", "terminated"] },
       status: agent.status,
+      "axl.peerId": null,
+      "axl.multiaddr": null,
       "power.state": null,
       "power.lastActivityAt": lastActivity,
       "power.keepAlive": agent.power?.keepAlive ?? { $ne: true },
@@ -236,6 +256,8 @@ export async function reconcileFleetAgentPower(now = new Date()) {
     fleetAgentPowerEnabled() ? col.find({
       ...base,
       status: { $in: ["idle", "running"] },
+      "axl.peerId": null,
+      "axl.multiaddr": null,
       "power.state": null,
       $or: [
         { "power.lastActivityAt": null },

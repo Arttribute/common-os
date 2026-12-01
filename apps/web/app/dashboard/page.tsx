@@ -859,7 +859,7 @@ export default function DashboardPage() {
                         Always on
                       </Label>
                       <p className="text-xs text-muted-foreground">
-                        Always on requires a paid plan and enables direct peer delivery. On-demand agents wake for queued work.
+                        Always on requires a paid plan. On-demand agents wake for queued work.
                       </p>
                     </div>
                   )}

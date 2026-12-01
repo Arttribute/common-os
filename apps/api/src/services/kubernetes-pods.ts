@@ -1,4 +1,13 @@
+import type { V1Pod } from "@kubernetes/client-node";
 import { kubernetesStatusCode } from "./kubernetes-errors";
+
+export function hasQueueOnlyFleetIngress(pod: V1Pod) {
+  const containers = pod.spec?.containers ?? [];
+  if (containers.length !== 1 || pod.metadata?.ownerReferences?.length) return false;
+  const [container] = containers;
+  const peerMode = container.env?.find((variable) => variable.name === "AXL_MODE")?.value;
+  return container.name === "agent" && (peerMode === "off" || peerMode === "disabled");
+}
 
 type PodLike = {
   metadata?: {

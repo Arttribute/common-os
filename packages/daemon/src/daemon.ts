@@ -1652,15 +1652,19 @@ async function discoverFleetPeers(): Promise<void> {
       role?: string | null;
       peerId: string | null;
       multiaddr: string | null;
+      queuedPeerDelivery?: boolean;
       permissionTier: string;
       walletAddress?: string | null;
       chainIds?: number[];
     }>;
 
     for (const peer of peers) {
-      if (peer.peerId && peer.agentId !== config.agentId) {
-        peerIdToAgentId.set(peer.peerId, peer.agentId);
-        agentIdToPeerId.set(peer.agentId, peer.peerId);
+      if ((peer.peerId || peer.queuedPeerDelivery) && peer.agentId !== config.agentId) {
+        if (peer.peerId) {
+          peerIdToAgentId.set(peer.peerId, peer.agentId);
+          agentIdToPeerId.set(peer.agentId, peer.peerId);
+        }
+        if (peer.queuedPeerDelivery) queuedPeerAgentIds.add(peer.agentId);
         if (peer.role) {
           agentIdToRole.set(peer.agentId, peer.role);
           for (const alias of roleAliases(peer.role)) {
@@ -1679,12 +1683,11 @@ async function discoverFleetPeers(): Promise<void> {
       (p) =>
         p.permissionTier === "manager" &&
         p.agentId !== config.agentId &&
-        p.peerId
+        (p.peerId || p.queuedPeerDelivery)
     );
 
     if (manager) {
       config.managerAgentId = manager.agentId;
-      config.managerPeerId = manager.peerId!;
       console.log(
         `[daemon] manager peer cached  agentId=${
           manager.agentId
@@ -1700,6 +1703,7 @@ async function discoverFleetPeers(): Promise<void> {
 
 const peerIdToAgentId = new Map<string, string>();
 const agentIdToPeerId = new Map<string, string>();
+const queuedPeerAgentIds = new Set<string>();
 const agentIdToRole = new Map<string, string>();
 const peerAliasToAgentId = new Map<string, string>();
 const agentIdToWalletAddress = new Map<string, string>();
@@ -1739,20 +1743,19 @@ function roleAliases(role: string): string[] {
 }
 
 function axlPeerDirectory(): string {
-  const rows = Array.from(agentIdToPeerId.entries()).map(
-    ([agentId, peerId]) => {
-      const role = agentIdToRole.get(agentId) ?? "unknown role";
-      const manager = agentId === config.managerAgentId ? " manager" : "";
-      return `| ${role}${manager} | ${agentId} | ${peerId} |`;
-    }
-  );
+  const agentIds = new Set([...agentIdToPeerId.keys(), ...queuedPeerAgentIds]);
+  const rows = Array.from(agentIds, (agentId) => {
+    const role = agentIdToRole.get(agentId) ?? "unknown role";
+    const manager = agentId === config.managerAgentId ? " manager" : "";
+    return `| ${role}${manager} | ${agentId} | ${agentIdToPeerId.get(agentId) ?? "queued"} |`;
+  });
 
   if (rows.length === 0) {
     return "No fleet AXL peers are cached yet. The optional AXL tool refreshes peer discovery only when it is called.";
   }
 
   return [
-    "| Role | Agent ID | AXL peer ID |",
+    "| Role | Agent ID | Delivery |",
     "|------|----------|-------------|",
     ...rows,
   ].join("\n");
@@ -2058,73 +2061,71 @@ async function recordInboundAxlResponse(body: {
   if (!res.ok) throw new Error(`AXL response record failed: ${res.status}`);
 }
 
+async function queuePeerMessage(toAgentId: string, content: string): Promise<void> {
+  const body = JSON.stringify({ toAgentId, content, requestId: `peer_${randomBytes(16).toString("hex")}` });
+  const submit = () => fetch(`${config.apiUrl}/agents/${config.agentId}/messages/peer`, {
+    method: "POST",
+    headers: commonOsAgentHeaders(),
+    body,
+    signal: AbortSignal.timeout(15_000),
+  });
+  let response = await submit().catch(() => null);
+  if (!response || [502, 503, 504].includes(response.status)) response = await submit();
+  if (response.status === 202) return;
+  throw new Error(`Could not queue peer message (${response.status})`);
+}
+
 async function resolveAxlTarget(
   target: string
-): Promise<{ agentId: string; peerId: string }> {
+): Promise<{ agentId: string; peerId?: string }> {
   const normalized = target.trim();
   const alias = normalizeAxlAlias(normalized);
   if (!normalized) throw new Error("AXL target is required");
 
   const wantsManager =
     /\b(manager|master|lead|fleet\s+(manager|master))\b/i.test(normalized);
-  if (wantsManager) {
-    if (!config.managerAgentId || !config.managerPeerId)
-      await discoverFleetPeers();
-    if (config.managerAgentId && config.managerPeerId) {
-      return { agentId: config.managerAgentId, peerId: config.managerPeerId };
-    }
-  }
-
-  let peerId = agentIdToPeerId.get(normalized);
-  if (peerId) return { agentId: normalized, peerId };
-
-  const aliasAgentId =
-    peerAliasToAgentId.get(alias) ??
-    peerAliasToAgentId.get(alias.replace(/\s+/g, ""));
-  if (aliasAgentId) {
-    peerId = agentIdToPeerId.get(aliasAgentId);
-    if (peerId) return { agentId: aliasAgentId, peerId };
-  }
+  const cached = () => {
+    const agentId = (wantsManager ? config.managerAgentId : undefined) ??
+      peerIdToAgentId.get(normalized) ??
+      peerAliasToAgentId.get(alias) ??
+      peerAliasToAgentId.get(alias.replace(/\s+/g, "")) ??
+      normalized;
+    const peerId = agentIdToPeerId.get(agentId);
+    if (peerId || queuedPeerAgentIds.has(agentId)) return { agentId, peerId };
+    return null;
+  };
+  if (wantsManager && !config.managerAgentId) await discoverFleetPeers();
+  const known = cached();
+  if (known) return known;
 
   const resolved = await resolveAgentByName(normalized);
-  if (resolved?.agentId && resolved.peerId) {
-    peerIdToAgentId.set(resolved.peerId, resolved.agentId);
-    agentIdToPeerId.set(resolved.agentId, resolved.peerId);
-    return { agentId: resolved.agentId, peerId: resolved.peerId };
+  if (resolved) {
+    const { agentId, peerId } = resolved;
+    if (peerId) {
+      peerIdToAgentId.set(peerId, agentId);
+      agentIdToPeerId.set(agentId, peerId);
+    }
+    if (resolved.queuedPeerDelivery) queuedPeerAgentIds.add(agentId);
+    if (peerId || resolved.queuedPeerDelivery) return { agentId, peerId };
   }
-
-  if (resolved?.agentId) {
-    peerId = agentIdToPeerId.get(resolved.agentId);
-    if (peerId) return { agentId: resolved.agentId, peerId };
-  }
-
   await discoverFleetPeers();
-  peerId = agentIdToPeerId.get(normalized);
-  if (peerId) return { agentId: normalized, peerId };
-
-  const refreshedAliasAgentId =
-    peerAliasToAgentId.get(alias) ??
-    peerAliasToAgentId.get(alias.replace(/\s+/g, ""));
-  if (refreshedAliasAgentId) {
-    peerId = agentIdToPeerId.get(refreshedAliasAgentId);
-    if (peerId) return { agentId: refreshedAliasAgentId, peerId };
-  }
-
-  const agentId = peerIdToAgentId.get(normalized);
-  if (agentId) return { agentId, peerId: normalized };
-
+  const refreshed = cached();
+  if (refreshed) return refreshed;
   throw new Error(`Could not resolve AXL target: ${target}`);
 }
 
 // ─── AXL agent resolution ─────────────────────────────────────────────────
 
-async function resolveAgentByName(name: string): Promise<{
+type ResolvedAgentPeer = {
   agentId: string;
   multiaddr?: string | null;
   peerId?: string;
   role?: string;
   fleetId?: string;
-} | null> {
+  queuedPeerDelivery?: boolean;
+};
+
+async function resolveAgentByName(name: string): Promise<ResolvedAgentPeer | null> {
   try {
     const res = await fetch(
       `${config.apiUrl}/agents/resolve/${encodeURIComponent(name)}`,
@@ -2134,21 +2135,9 @@ async function resolveAgentByName(name: string): Promise<{
       }
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as {
-      agentId?: string;
-      multiaddr?: string;
-      peerId?: string;
-      role?: string;
-      fleetId?: string;
-    };
-    if (!data.agentId || (!data.peerId && !data.multiaddr)) return null;
-    return data as {
-      agentId: string;
-      multiaddr?: string | null;
-      peerId?: string;
-      role?: string;
-      fleetId?: string;
-    };
+    const data = (await res.json()) as ResolvedAgentPeer;
+    if (!data.agentId || (!data.peerId && !data.multiaddr && !data.queuedPeerDelivery)) return null;
+    return { ...data, peerId: data.peerId ?? undefined };
   } catch {
     return null;
   }
@@ -3301,7 +3290,7 @@ const TOOL_CATALOG: ToolCatalogEntry[] = [
   {
     name: "send_axl_message",
     description:
-      "Send a CommonOS fleet message over AXL/P2P. Only use when explicitly requested — OpenClaw/channel connectors are the normal messaging surface.",
+      "Send a CommonOS peer message. It can wake on-demand fleet agents and also supports direct AXL peers. Use only when explicitly requested.",
     parameters: {
       type: "object",
       properties: {
@@ -4050,13 +4039,21 @@ async function executeLocalTool(
     if (!content) throw new Error('send_axl_message requires "content"');
 
     const resolved = await resolveAxlTarget(target);
-    await sendAxlMessage(resolved.peerId, resolved.agentId, content, {
+    const current = await resolveAgentByName(resolved.agentId);
+    const queuedDelivery = current?.queuedPeerDelivery ?? queuedPeerAgentIds.has(resolved.agentId);
+    if (queuedDelivery) {
+      await queuePeerMessage(resolved.agentId, content);
+      return `Queued for ${resolved.agentId}.`;
+    }
+    const peerId = current?.peerId ?? resolved.peerId;
+    if (!peerId) throw new Error("This peer's delivery route is unavailable");
+    await sendAxlMessage(peerId, resolved.agentId, content, {
       type: "request",
     });
 
     return [
       `Sent via AXL to ${resolved.agentId}.`,
-      `peerId=${resolved.peerId}`,
+      `peerId=${peerId}`,
       `content=${content}`,
     ].join("\n");
   }

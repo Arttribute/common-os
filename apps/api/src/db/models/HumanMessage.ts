@@ -25,6 +25,7 @@ const HumanMessageSchema = new Schema<HumanMessageDoc>(
     toAgentId: { type: String, default: null },
     axlPeerId: { type: String, default: null },
     axlMessageId: { type: String, default: null },
+    peerReplyMessageId: { type: String, default: null },
     createdAt: { type: Date, required: true },
   },
   { versionKey: false }

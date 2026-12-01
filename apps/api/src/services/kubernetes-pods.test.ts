@@ -1,4 +1,24 @@
-import { createKubernetesPodIdempotently } from "./kubernetes-pods";
+import { createKubernetesPodIdempotently, hasQueueOnlyFleetIngress } from "./kubernetes-pods";
+
+describe("fleet pod delivery mode", () => {
+  it.each([["off", true], ["disabled", true], ["explicit", false], ["auto", false], [undefined, false]])(
+    "uses the actual listener configuration (%s)",
+    (peerMode, allowed) => {
+      expect(hasQueueOnlyFleetIngress({
+        spec: { containers: [{ name: "agent", env: [{ name: "AXL_MODE", value: peerMode }] }] },
+      })).toBe(allowed);
+    },
+  );
+
+  it("treats an additional inbound runtime as a sleep blocker", () => {
+    expect(hasQueueOnlyFleetIngress({
+      spec: { containers: [
+        { name: "agent", env: [{ name: "AXL_MODE", value: "off" }] },
+        { name: "runtime" },
+      ] },
+    })).toBe(false);
+  });
+});
 
 function statusError(statusCode: number) {
   return Object.assign(new Error(`HTTP ${statusCode}`), { statusCode });

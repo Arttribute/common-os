@@ -1,22 +1,24 @@
 import { Hono } from "hono";
-import { agents, fleets, humanMessages, tasks, worldStates } from "../db/mongo.js";
+import { agents, agentSessions, fleets, humanMessages, tasks, worldStates } from "../db/mongo.js";
+import { agentRuntimeRouter } from "../routes/agentRuntime.js";
 import { agentsRouter } from "../routes/agents.js";
-import type { AgentDoc, Env } from "../types.js";
+import type { AgentDoc, Env, HumanMessageDoc } from "../types.js";
 import { hasPaidRuntimePlan, reconcileFleetAgentPower } from "./agent-power.js";
-import { suspendableFleetPod, suspendComputerPod } from "./cloud-init.js";
+import { suspendableFleetPod, suspendFleetPod } from "./cloud-init.js";
 import { agentCommonsServiceToken, launchCloudInstance, provisionAgent } from "./provisioner.js";
 
 jest.mock("../db/mongo.js", () => ({
-  agents: jest.fn(), fleets: jest.fn(), humanMessages: jest.fn(),
+  agents: jest.fn(), agentSessions: jest.fn(), fleets: jest.fn(), humanMessages: jest.fn(),
   messages: jest.fn(), tasks: jest.fn(), tenants: jest.fn(), worldStates: jest.fn(),
 }));
 jest.mock("./cloud-init.js", () => ({
-  suspendableFleetPod: jest.fn(), suspendComputerPod: jest.fn(),
+  suspendableFleetPod: jest.fn(), suspendFleetPod: jest.fn(),
   normalizeWorkspaceReadPath: jest.fn(),
 }));
 jest.mock("./provisioner.js", () => ({
   agentCommonsServiceToken: jest.fn(), launchCloudInstance: jest.fn(), provisionAgent: jest.fn(),
 }));
+jest.mock("./agentWallet.js", () => ({ sendAgentTransaction: jest.fn() }));
 
 const now = new Date("2026-12-01T04:00:00Z");
 const agent = {
@@ -63,6 +65,7 @@ beforeEach(() => {
   jest.mocked(humanMessages).mockResolvedValue({ exists: messageExists } as never);
   jest.mocked(agentCommonsServiceToken).mockResolvedValue("service-token");
   jest.mocked(suspendableFleetPod).mockResolvedValue("pod-original");
+  jest.mocked(suspendFleetPod).mockResolvedValue(true);
   findOne.mockReturnValue({ lean: async () => agent });
   findOneAndUpdate.mockReturnValue({ lean: async () => null });
   updateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
@@ -166,7 +169,7 @@ test("does not interrupt work or suspend a pod without a compatible workspace", 
   jest.mocked(suspendableFleetPod).mockResolvedValueOnce(null);
   await reconcileFleetAgentPower(now);
   expect(findOneAndUpdate).not.toHaveBeenCalled();
-  expect(suspendComputerPod).not.toHaveBeenCalled();
+  expect(suspendFleetPod).not.toHaveBeenCalled();
 });
 
 test("suspends a legacy idle agent using the exact pod UID and preserves its workspace", async () => {
@@ -176,12 +179,34 @@ test("suspends a legacy idle agent using the exact pod UID and preserves its wor
   });
   await reconcileFleetAgentPower(now);
   expect(find).toHaveBeenCalledWith(expect.objectContaining({ kind: { $ne: "computer" } }));
-  expect(suspendComputerPod).toHaveBeenCalledWith({
-    provider: "aws", region: "eu-west-1", namespace: "agent-agt-example",
-    podName: "agent-agt-example", podUid: "pod-original",
-  });
+  expect(suspendFleetPod).toHaveBeenCalledWith("agent-agt-example", "agt_example", "pod-original");
   expect(updateOne).toHaveBeenCalledWith(expect.objectContaining({ "power.state": "suspending" }),
     expect.objectContaining({ $set: expect.objectContaining({ "power.state": "sleeping" }) }));
+});
+
+test("never opts a registered direct peer into sleep, even with a managed power record", async () => {
+  inventory({ idle: [{
+    ...agent,
+    axl: { peerId: "registered-peer", multiaddr: null },
+    power: { ...agent.power, managed: true },
+  }] });
+  await reconcileFleetAgentPower(now);
+  expect(suspendableFleetPod).not.toHaveBeenCalled();
+  expect(suspendFleetPod).not.toHaveBeenCalled();
+  expect(findOneAndUpdate).not.toHaveBeenCalled();
+});
+
+test("cancels an existing sleep claim if it would remove a direct listener", async () => {
+  inventory({ transitioning: [{
+    ...agent, status: "stopping",
+    power: { ...agent.power, managed: true, state: "suspending", podUid: "pod-original" },
+  }] });
+  jest.mocked(suspendFleetPod).mockResolvedValue(false);
+  await reconcileFleetAgentPower(now);
+  expect(updateOne).toHaveBeenCalledWith(
+    expect.objectContaining({ "power.state": "suspending", "power.podUid": "pod-original" }),
+    { $set: expect.objectContaining({ desiredState: "running", status: "idle", "power.state": null }) },
+  );
 });
 
 test("honors a paid opt-in and revokes it after the plan expires", async () => {
@@ -211,4 +236,70 @@ test("durable work wakes an agent once even if idle shutdown is disabled", async
   expect(launchCloudInstance).toHaveBeenCalledTimes(1);
   expect(launchCloudInstance).toHaveBeenCalledWith(expect.objectContaining({ _id: agent._id }),
     expect.objectContaining({ kind: "agent", integrationPath: "native" }), expect.stringMatching(/^cos_agent_/), null);
+});
+
+test("a peer request queues durably while the recipient is asleep and a retry wakes it once", async () => {
+  const senderId = "agt_sender";
+  const sleeping = {
+    ...agent, status: "stopped", power: { state: "sleeping", managed: true },
+  } as AgentDoc;
+  inventory({ transitioning: [sleeping] });
+  findOne.mockImplementation(({ _id }) => ({
+    lean: async () => {
+      if (_id === senderId) return { ...agent, _id: senderId };
+      if (_id === sleeping._id) return sleeping;
+      return null;
+    },
+  }));
+  jest.mocked(agentSessions).mockResolvedValue({
+    findOne: () => ({ lean: async () => ({ _id: "session-local" }) }),
+  } as never);
+  const messages = new Map<string, HumanMessageDoc>();
+  const insertMany = jest.fn(async (docs: HumanMessageDoc[]) => {
+    for (const doc of docs) messages.set(doc._id, doc);
+  });
+  const session = {};
+  jest.mocked(humanMessages).mockResolvedValue({
+    db: { transaction: async (write: (session: object) => unknown) => write(session) },
+    findById: (id: string) => {
+      const query = { lean: async () => messages.get(id), session: () => query };
+      return query;
+    },
+    insertMany,
+    exists: async (filter: { agentId: string }) => Array.from(messages.values())
+      .some((message) => message.agentId === filter.agentId && message.status === "pending"),
+  } as never);
+  const app = new Hono<Env>();
+  app.use("*", async (c, next) => {
+    c.set("authType", "agent");
+    c.set("agentId", senderId);
+    c.set("tenantId", agent.tenantId);
+    await next();
+  });
+  app.route("/agents", agentRuntimeRouter);
+  const send = (toAgentId: string, fromAgentId = senderId, content = "ping") =>
+    app.request(`/agents/${fromAgentId}/messages/peer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toAgentId, requestId: "stable-request-id", content }),
+    });
+  expect((await send(agent._id, "agt_spoofed")).status).toBe(403);
+  expect((await send("agt_external")).status).toBe(409);
+  const accepted = await send(agent._id);
+  expect(accepted.status).toBe(202);
+  expect(await (await send(agent._id)).json()).toEqual(await accepted.json());
+  expect((await send(agent._id, senderId, "different")).status).toBe(409);
+  expect(insertMany).toHaveBeenCalledTimes(1);
+  expect(insertMany).toHaveBeenCalledWith([
+    expect.objectContaining({ agentId: agent._id, status: "pending", axlDirection: "inbound" }),
+    expect.objectContaining({ agentId: senderId, axlDirection: "outbound" }),
+  ], { session });
+  expect(findOne).toHaveBeenCalledWith(expect.objectContaining({
+    _id: agent._id, tenantId: agent.tenantId, fleetId: agent.fleetId,
+  }));
+  findOneAndUpdate.mockImplementation((_filter, update) => ({
+    lean: async () => ({ ...sleeping, ...update.$set, power: { state: "waking" } }),
+  }));
+  await reconcileFleetAgentPower(now);
+  expect(launchCloudInstance).toHaveBeenCalledTimes(1);
 });

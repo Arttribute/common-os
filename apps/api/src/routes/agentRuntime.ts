@@ -1,5 +1,7 @@
 import { Hono } from "hono";
-import { randomBytes } from "crypto";
+import { bodyLimit } from "hono/body-limit";
+import { createHash, randomBytes } from "crypto";
+import type { ClientSession } from "mongoose";
 import {
   agents,
   tasks,
@@ -14,7 +16,7 @@ import {
   enqueueHumanMessage,
   broadcastToFleet,
 } from "../db/memory.js";
-import { recordAgentWork } from "../services/agent-power.js";
+import { acceptsQueuedPeerMessages, recordAgentWork } from "../services/agent-power.js";
 import {
   agentCommonsServiceToken,
   registerWithAgentCommons,
@@ -144,7 +146,7 @@ async function ensureAxlSession(
     (participantPeerId ? participantPeerId.slice(0, 16) : "unknown peer");
   const title = `AXL chat with ${label}`;
   const commons = await persistNormalizedCommonsIdentity(agent);
-  const agcSessionId = await createAgcSession(commons.agentId ?? "", title);
+  const agcSessionId = await createAgcSession(commons.agentId ?? "", title).catch(() => null);
   const sessionId =
     agcSessionId ??
     `axlsess_${Date.now().toString(36)}${randomBytes(4).toString("hex")}`;
@@ -258,7 +260,8 @@ router.get("/resolve/:name", async (c) => {
   try {
     // peerId format: legacy base58 multihash (Qm...) or newer base36 (12D3...)
     const looksLikePeerId =
-      /^(Qm[1-9A-HJ-NP-Za-km-z]{40,}|12D3[a-zA-Z0-9]{40,})/.test(name);
+      /^(?:[a-f0-9]{64}|Qm[1-9A-HJ-NP-Za-km-z]{40,}|12D3[a-zA-Z0-9]{40,})$/i.test(name);
+    const fields = { axl: 1, config: 1, fleetId: 1, tenantId: 1, commons: 1, wallet: 1, kind: 1, pod: 1, power: 1 };
 
     let agent: Awaited<ReturnType<typeof col.findOne>> = null;
 
@@ -266,7 +269,7 @@ router.get("/resolve/:name", async (c) => {
       agent = await col
         .findOne(
           { "axl.peerId": name },
-          { _id: 1, axl: 1, config: 1, fleetId: 1, commons: 1, wallet: 1 }
+          fields
         )
         .lean();
     } else {
@@ -274,7 +277,7 @@ router.get("/resolve/:name", async (c) => {
       agent = await col
         .findOne(
           { _id: name },
-          { _id: 1, axl: 1, config: 1, fleetId: 1, commons: 1, wallet: 1 }
+          fields
         )
         .lean();
     }
@@ -290,6 +293,7 @@ router.get("/resolve/:name", async (c) => {
       walletAddress:
         agent.wallet?.address ?? agent.commons?.walletAddress ?? null,
       chainIds: agent.wallet?.chainIds ?? [84532],
+      queuedPeerDelivery: agent.tenantId === c.get("tenantId") && acceptsQueuedPeerMessages(agent),
       source: "db",
     });
   } catch {
@@ -423,11 +427,16 @@ router.get("/:agentId/messages/next", async (c) => {
         `[runtime] message ${msg._id} has no Agent Commons sessionId; daemon will use runtime-local session handling`
       );
     }
+    // Peer messages carry sender context and must never be interpreted as a
+    // first-party terminal or browser instruction by an older daemon.
+    const content = msg.peerReplyMessageId
+      ? `Message from fleet peer ${msg.fromAgentId}:\n\n${msg.content}`
+      : msg.content;
     const messages = await buildMessageHistory(
       agentId,
       msg.sessionId,
       msg._id,
-      msg.content
+      content
     );
     console.log(
       `[runtime] dispatch message ${msg._id} agcSession=${
@@ -444,7 +453,7 @@ router.get("/:agentId/messages/next", async (c) => {
     });
     return c.json({
       id: msg._id,
-      content: msg.content,
+      content,
       messages,
       sessionId: msg.sessionId ?? null,
       agcSessionId,
@@ -463,6 +472,7 @@ router.get("/:agentId/messages/next", async (c) => {
     const staleBefore = new Date(now.getTime() - MESSAGE_RECLAIM_MS);
     const available = {
       agentId,
+      axlDirection: { $ne: "outbound" },
       $or: [
         { status: "pending" },
         { status: "processing", processingStartedAt: { $lte: staleBefore } },
@@ -509,6 +519,93 @@ router.get("/:agentId/messages/next", async (c) => {
     if (!claimed) return c.body(null, 204);
     return await dispatchMessage(claimed as HumanMessageDoc);
   } catch {
+    return c.json({ error: "database error" }, 503);
+  }
+});
+
+// The API acknowledges a fleet peer request only once it and its reply
+// destination are durable. The recipient can be asleep during this write.
+router.post("/:agentId/messages/peer", bodyLimit({ maxSize: 32_768 }), async (c) => {
+  const fromAgentId = c.req.param("agentId");
+  if (c.get("authType") !== "agent" || c.get("agentId") !== fromAgentId) {
+    return c.json({ error: "agent authorization required" }, 403);
+  }
+  const body = await c.req.json().catch(() => null);
+  if (
+    typeof body?.toAgentId !== "string" || !/^[\w-]{1,128}$/.test(body.toAgentId) ||
+    body.toAgentId === fromAgentId ||
+    typeof body.requestId !== "string" || !/^[\w-]{8,96}$/.test(body.requestId) ||
+    typeof body.content !== "string" || !body.content.trim() || body.content.length > 16_000
+  ) return c.json({ error: "Invalid peer message" }, 400);
+  const { toAgentId, requestId, content } = body as { toAgentId: string; requestId: string; content: string };
+  const tenantId = c.get("tenantId");
+  const key = createHash("sha256").update(JSON.stringify([tenantId, fromAgentId, requestId])).digest("hex");
+  const inboundId = `hmsg_peer_in_${key}`;
+  const outboundId = `hmsg_peer_out_${key}`;
+  const matchesRequest = (message: { toAgentId?: string | null; content: string }) =>
+    message.toAgentId === toAgentId && message.content === content;
+  try {
+    const col = await humanMessages();
+    const existing = await col.findById(inboundId, { toAgentId: 1, content: 1 }).lean();
+    if (existing) {
+      if (!matchesRequest(existing)) return c.json({ error: "Peer request ID already used" }, 409);
+      return c.json({ id: inboundId, delivery: "queued" }, 202);
+    }
+    const agentCol = await agents();
+    const sender = await agentCol.findOne({ _id: fromAgentId, tenantId, status: { $ne: "terminated" } }).lean();
+    if (!sender) return c.json({ error: "agent not found" }, 404);
+    const target = await agentCol.findOne({
+      _id: toAgentId, tenantId, fleetId: sender.fleetId, status: { $ne: "terminated" },
+    }).lean();
+    if (!target || !acceptsQueuedPeerMessages(target)) {
+      return c.json({ code: "direct_peer_required" }, 409);
+    }
+    const [inboundSessionId, outboundSessionId] = await Promise.all([
+      ensureAxlSession(target, { agentId: fromAgentId }),
+      ensureAxlSession(sender, { agentId: toAgentId }),
+    ]);
+    const now = new Date();
+    const shared = {
+      tenantId, fleetId: sender.fleetId, fromAgentId, toAgentId, content,
+      source: "axl", axlMessageId: requestId, createdAt: now, updatedAt: now,
+    };
+    const inbound = {
+      ...shared, _id: inboundId, agentId: toAgentId, sessionId: inboundSessionId,
+      status: "pending", axlDirection: "inbound", peerReplyMessageId: outboundId,
+    };
+    const result = await col.db.transaction(async (session) => {
+      const existing = await col.findById(inboundId, { toAgentId: 1, content: 1 }).session(session).lean();
+      if (existing) return matchesRequest(existing) ? "duplicate" : "conflict";
+      await col.insertMany([inbound, {
+        ...shared, _id: outboundId, agentId: fromAgentId, sessionId: outboundSessionId,
+        status: "processing", axlDirection: "outbound", processingStartedAt: now,
+      }], { session });
+      return "created";
+    }, { writeConcern: { w: "majority" } });
+    if (result === "conflict") return c.json({ error: "Peer request ID already used" }, 409);
+    if (result === "created") {
+      enqueueHumanMessage(toAgentId, inboundId);
+      for (const [agentId, msgId, sessionId, axlDirection] of [
+        [toAgentId, inboundId, inboundSessionId, "inbound"],
+        [fromAgentId, outboundId, outboundSessionId, "outbound"],
+      ]) {
+        broadcastToFleet(sender.fleetId, {
+          type: "human_message", agentId, msgId, sessionId, source: "axl",
+          axlDirection, fromAgentId, toAgentId, content, ts: now.toISOString(),
+        });
+      }
+    }
+    return c.json({ id: inboundId, delivery: "queued" }, 202);
+  } catch (error) {
+    if ((error as { code?: number })?.code === 11000) {
+      const existing = await humanMessages()
+        .then((col) => col.findById(inboundId, { toAgentId: 1, content: 1 }).lean())
+        .catch(() => null);
+      if (existing) {
+        if (!matchesRequest(existing)) return c.json({ error: "Peer request ID already used" }, 409);
+        return c.json({ id: inboundId, delivery: "queued" }, 202);
+      }
+    }
     return c.json({ error: "database error" }, 503);
   }
 });
@@ -822,6 +919,47 @@ router.post("/:agentId/messages/axl/response", async (c) => {
   }
 });
 
+async function settleRuntimeMessage(
+  lookup: { _id: string; agentId: string },
+  outcome: Partial<HumanMessageDoc> & { status: "responded" | "failed"; updatedAt: Date },
+  peerReplyMessageId?: string | null,
+) {
+  const col = await humanMessages();
+  async function persist(session?: ClientSession) {
+    const msg = await col.findOneAndUpdate(
+      outcome.status === "responded" || peerReplyMessageId
+        ? { ...lookup, status: { $ne: "responded" } }
+        : lookup,
+      { $set: outcome },
+      { returnDocument: "after", session },
+    ).lean();
+    if (!msg || !peerReplyMessageId) return { msg };
+    const { status, response, error, respondedAt, failedAt, updatedAt } = outcome;
+    const reply = await col.findOneAndUpdate(
+      {
+        _id: peerReplyMessageId, tenantId: msg.tenantId, agentId: msg.fromAgentId,
+        toAgentId: msg.agentId, axlDirection: "outbound",
+      },
+      { $set: { status, response, error, respondedAt, failedAt, updatedAt } },
+      { returnDocument: "after", session },
+    ).lean();
+    if (!reply) throw new Error("The peer reply record is missing");
+    return { msg, reply };
+  }
+  const { msg, reply } = peerReplyMessageId
+    ? await col.db.transaction(persist, { writeConcern: { w: "majority" } })
+    : await persist();
+  if (reply) {
+    broadcastToFleet(reply.fleetId, {
+      type: outcome.status === "responded" ? "agent_response" : "message_failed",
+      agentId: reply.agentId, msgId: reply._id, sessionId: reply.sessionId,
+      fromAgentId: lookup.agentId, response: outcome.response, error: outcome.error,
+      ts: outcome.updatedAt.toISOString(),
+    });
+  }
+  return msg;
+}
+
 // POST /agents/:agentId/messages/:msgId/respond — daemon posts agent's response
 router.post("/:agentId/messages/:msgId/respond", async (c) => {
   if (c.get("authType") !== "agent") {
@@ -848,33 +986,21 @@ router.post("/:agentId/messages/:msgId/respond", async (c) => {
 
   try {
     const existing = await (await humanMessages())
-      .findOne({ _id: msgId, agentId }, { sessionId: 1, status: 1 })
+      .findOne({ _id: msgId, agentId }, { sessionId: 1, status: 1, peerReplyMessageId: 1 })
       .lean();
     if (!existing) return c.json({ error: "message not found" }, 404);
     if (existing.status === "responded") {
       return c.json({ ok: true, duplicate: true });
     }
-    const msg = await (
-      await humanMessages()
-    )
-      .findOneAndUpdate(
-        { _id: msgId, agentId, status: { $ne: "responded" } },
-        {
-          $set: {
-            status: "responded",
-            response: body.response,
-            usage: body.usage ?? null,
-            error: null,
-            respondedAt: now,
-            updatedAt: now,
-            ...(!existing?.sessionId && body.agcSessionId
-              ? { sessionId: body.agcSessionId }
-              : {}),
-          },
-        },
-        { returnDocument: "after" }
-      )
-      .lean();
+    const msg = await settleRuntimeMessage({ _id: msgId, agentId }, {
+      status: "responded",
+      response: body.response,
+      usage: body.usage ?? null,
+      error: null,
+      respondedAt: now,
+      updatedAt: now,
+      ...(!existing.sessionId && body.agcSessionId ? { sessionId: body.agcSessionId } : {}),
+    }, existing.peerReplyMessageId);
     if (!msg) {
       const current = await (await humanMessages())
         .findOne({ _id: msgId, agentId }, { status: 1 })
@@ -1035,13 +1161,14 @@ router.post("/:agentId/messages/:msgId/fail", async (c) => {
   const error = (body.error ?? "agent runtime failed").slice(0, 1000);
 
   try {
-    const msg = await (await humanMessages())
-      .findOneAndUpdate(
-        { _id: msgId, agentId },
-        { $set: { status: "failed", error, failedAt: now, updatedAt: now } },
-        { returnDocument: "after" }
-      )
+    const existing = await (await humanMessages())
+      .findOne({ _id: msgId, agentId }, { status: 1, peerReplyMessageId: 1 })
       .lean();
+    if (!existing) return c.json({ error: "message not found" }, 404);
+    const msg = await settleRuntimeMessage({ _id: msgId, agentId }, {
+      status: "failed", error, failedAt: now, updatedAt: now,
+    }, existing.peerReplyMessageId);
+    if (!msg && existing.peerReplyMessageId) return c.json({ ok: true, duplicate: true });
     if (!msg) return c.json({ error: "message not found" }, 404);
 
     broadcastToFleet(msg.fleetId, {
