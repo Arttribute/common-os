@@ -16,7 +16,9 @@ export const targets = {
   services: {
     inputs: [
       'apps/api', 'apps/runner', 'packages', 'tsconfig.json', 'turbo.json',
-      'buildspec.aws.yml', 'infra/aws/ecs-express-services.yml',
+      // Build-only tooling changes take effect on the next deploy. The AWS
+      // service definition and deployment scripts can change live resources.
+      'infra/aws/ecs-express-services.yml',
       'infra/aws/deploy-services-stack.sh', 'infra/aws/set-express-alarm-threshold.sh',
     ],
     importers: [

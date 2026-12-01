@@ -76,10 +76,13 @@ jobs:
 
       - name: Start CodeBuild deployment
         id: build
+        env:
+          FORCE_IMAGE_REBUILD: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           build_id=$(aws codebuild start-build \
             --project-name "${{ vars.AWS_CODEBUILD_PROJECT }}" \
             --source-version "${{ steps.source.outputs.version_id }}" \
+            --environment-variables-override "name=COMMON_OS_FORCE_IMAGE_REBUILD,value=$FORCE_IMAGE_REBUILD,type=PLAINTEXT" \
             --query 'build.id' --output text)
           echo "id=$build_id" >> "$GITHUB_OUTPUT"
 

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { lockedInputs } from './deploy-scope.mjs';
+import { imageFingerprint, planImage } from './image-build-plan.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 
 const lock = () => ({
   lockfileVersion: '9.0',
@@ -59,4 +63,43 @@ test('unrecognized lockfiles cannot silently suppress a deployment', () => {
   assert.throws(() => backend(next), /Unrecognized dependency reference/);
   next.lockfileVersion = '10.0';
   assert.throws(() => backend(next), /Unsupported pnpm lockfile/);
+});
+
+test('API-only changes do not rebuild the agent or runner image', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'common-os-image-plan-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function write(path, content) {
+    const target = join(root, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+  write('apps/api/src/index.ts', 'baseline');
+  write('apps/runner/src/index.ts', 'baseline');
+  write('packages/daemon/src/daemon.ts', 'baseline');
+  const baseline = {
+    runner: imageFingerprint(root, 'runner'),
+    agent: imageFingerprint(root, 'agent'),
+  };
+  write('apps/api/src/index.ts', 'updated');
+  assert.equal(imageFingerprint(root, 'runner'), baseline.runner);
+  assert.equal(imageFingerprint(root, 'agent'), baseline.agent);
+  write('apps/runner/src/index.ts', 'updated');
+  assert.notEqual(imageFingerprint(root, 'runner'), baseline.runner);
+  assert.equal(imageFingerprint(root, 'agent'), baseline.agent);
+  write('packages/daemon/src/daemon.ts', 'updated');
+  assert.notEqual(imageFingerprint(root, 'agent'), baseline.agent);
+});
+
+test('reuse requires the currently deployed fingerprint and preserves the complete image URI', () => {
+  const repository = 'registry.example/common-os/runner';
+  const deployed = `${repository}:src-inputs-16`;
+  const current = { repository, deployed, fingerprint: 'inputs', buildNumber: 17 };
+  assert.deepEqual(planImage(current), { uri: deployed, build: false });
+  assert.deepEqual(planImage({ ...current, fingerprint: 'changed' }), {
+    uri: `${repository}:src-changed-17`, build: true,
+  });
+  assert.deepEqual(planImage({ ...current, force: true }), {
+    uri: `${repository}:src-inputs-17`, build: true,
+  });
+  assert.equal(planImage({ ...current, deployed: `${repository}:manual-160` }).build, true);
 });

@@ -14,6 +14,14 @@ Parameters:
   GitHubOidcProviderArn:
     Type: String
     Default: arn:aws:iam::286273777416:oidc-provider/token.actions.githubusercontent.com
+  InitializeWorkerCapacity:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: Set the initial worker count when creating the node group. Disable after Cluster Autoscaler is installed.
+
+Conditions:
+  SetInitialWorkerCapacity: !Equals [!Ref InitializeWorkerCapacity, "true"]
 
 Resources:
   Vpc:
@@ -158,10 +166,7 @@ Resources:
       DiskSize: 40
       ScalingConfig:
         MinSize: 2
-        # Keep one warm node beyond the two-AZ baseline so common interactive
-        # runtime starts normally avoid an EC2 launch. Cluster Autoscaler may
-        # grow this group to MaxSize and return it to this floor as demand falls.
-        DesiredSize: 3
+        DesiredSize: !If [SetInitialWorkerCapacity, 2, !Ref AWS::NoValue]
         MaxSize: 10
       UpdateConfig:
         MaxUnavailable: 1
