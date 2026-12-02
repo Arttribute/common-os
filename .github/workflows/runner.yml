@@ -3,6 +3,10 @@ name: Build runner image
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'apps/runner/**'
+      - '.github/workflows/runner.yml'
+  workflow_dispatch:
 
 # Keep staging deploys serialized.
 # Do not cancel an active Pulumi update mid-run.
