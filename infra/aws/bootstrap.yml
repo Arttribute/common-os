@@ -339,8 +339,8 @@ Resources:
       RepositoryName: common-os/agent
       ImageScanningConfiguration:
         ScanOnPush: true
-      LifecyclePolicy:
-        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep 30 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":30},"action":{"type":"expire"}}]}'
+      # Provisioned agents reuse their original image when they wake.
+      # Expire images only after checking live and resumable agents.
 
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
