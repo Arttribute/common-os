@@ -1214,7 +1214,7 @@ async function getKubeConfig(
   return kc;
 }
 
-async function kubeConfigForProvider(
+export async function kubeConfigForProvider(
   provider: "gcp" | "aws",
   region?: string | null
 ): Promise<k8s.KubeConfig> {

@@ -33,6 +33,7 @@ import { removeAgentFromWorldState } from "../services/world.js";
 import type { AgentDoc, Env, HumanMessageDoc } from "../types.js";
 import { publicAgent } from "../utils/public-agent.js";
 import { persistedRuntimeConfig } from "../services/runtime-config-safety.js";
+import { computerWorkload, runComputerWorkload } from "../services/computer-workloads.js";
 
 const router = new Hono<Env>();
 const AGC_URL = (
@@ -942,6 +943,37 @@ router.get("/:computerId/workspace/read", async (c) => {
       return c.json({ error: error.message }, error.status as any);
     }
     return c.json({ error: "could not read workspace file" }, 502);
+  }
+});
+
+router.post("/:computerId/workloads", async (c) => {
+  const denied = rejectAgentPrincipal(c);
+  if (denied) return denied;
+  const computer = await getBoundComputer(c);
+  if (isResponse(computer)) return computer;
+  if (computer.compute?.policy?.allowTerminal !== true) {
+    return c.json({ error: "Computer workloads require terminal permission." }, 403);
+  }
+  const namespace = computer.compute.namespace ?? computer.pod.namespaceId;
+  const podName = computer.compute.podName;
+  if (computer.status !== "running" || !namespace || !podName) {
+    return c.json({ error: "The computer is starting or asleep." }, 409);
+  }
+  const body = await c.req.json().catch(() => ({}));
+  const workload = computerWorkload(body && typeof body === "object" ? body : {});
+  if (!workload) return c.json({ error: "Invalid bounded workload." }, 400);
+  const id = "work_" + randomBytes(16).toString("hex");
+  await (await agents()).updateOne({ _id: computer._id }, { $set: { "compute.lastActivityAt": new Date() } });
+  try {
+    const result = await runComputerWorkload({
+      provider: computer.pod.provider,
+      region: computer.pod.region,
+      namespace,
+      podName,
+    }, workload.command);
+    return c.json({ id, computerId: computer._id, operation: workload.operation, ...result });
+  } catch {
+    return c.json({ error: "Common OS could not execute this workload." }, 503);
   }
 });
 
