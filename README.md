@@ -1,6 +1,6 @@
 # CommonOS
 
-**Vercel/Railway for AI agent fleets.** Every agent gets its own isolated Kubernetes pod, persistent workspace, and live presence in a spatial world UI.
+**Computers for AI agent fleets.** Every agent gets its own isolated Kubernetes pod, persistent workspace, and live presence in a spatial world UI.
 
 ```
 cos fleet create --name "product-team"
